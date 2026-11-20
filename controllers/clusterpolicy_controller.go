@@ -36,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,12 +50,14 @@ import (
 	"github.com/NVIDIA/gpu-operator/internal/conditions"
 	"github.com/NVIDIA/gpu-operator/internal/consts"
 	"github.com/NVIDIA/gpu-operator/internal/state"
+	"github.com/NVIDIA/gpu-operator/internal/utils"
 )
 
 const (
-	minDelayCR                      = 100 * time.Millisecond
-	maxDelayCR                      = 3 * time.Second
-	clusterPolicyControllerIndexKey = "metadata.nvidia.clusterpolicy.controller"
+	minDelayCR                          = 100 * time.Millisecond
+	maxDelayCR                          = 3 * time.Second
+	clusterPolicyControllerIndexKey     = "metadata.nvidia.clusterpolicy.controller"
+	clusterPolicyValidatorDaemonSetName = "nvidia-operator-validator"
 )
 
 // blank assignment to verify that ReconcileClusterPolicy implements reconcile.Reconciler
@@ -120,6 +123,10 @@ func (r *ClusterPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return reconcile.Result{}, err
 	}
 
+	if !instance.DeletionTimestamp.IsZero() {
+		return r.reconcileDelete(ctx, instance)
+	}
+
 	// The ClusterPolicy with the oldest creationTimestamp (name as tie-breaker) is
 	// treated as the singleton, so the choice is stable across operator restarts and
 	// derivable by other controllers (see getSingletonClusterPolicy).
@@ -148,6 +155,10 @@ func (r *ClusterPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		clusterPolicyCtrl.operatorMetrics.reconciliationStatus.Set(reconciliationStatusClusterPolicyUnavailable)
 		return ctrl.Result{}, err
+	}
+
+	if err := utils.EnsureFinalizer(ctx, r.Client, instance, nodeCleanupFinalizer); err != nil {
+		return ctrl.Result{}, fmt.Errorf("add node cleanup finalizer: %w", err)
 	}
 
 	if err := clusterPolicyCtrl.init(ctx, r, instance); err != nil {
@@ -282,6 +293,36 @@ func (r *ClusterPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *ClusterPolicyReconciler) reconcileDelete(ctx context.Context, instance *gpuv1.ClusterPolicy) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(instance, nodeCleanupFinalizer) || operandsRemovedTrue(instance) {
+		return ctrl.Result{}, nil
+	}
+
+	// Stop the validator before releasing placement. It can create Pods directly
+	// on a node, bypassing scheduler anti-affinity.
+	key := client.ObjectKey{Namespace: r.Namespace, Name: clusterPolicyValidatorDaemonSetName}
+	validator := &appsv1.DaemonSet{}
+	err := r.Get(ctx, key, validator)
+	if err != nil && !apierrors.IsNotFound(err) {
+		_ = setOperandsRemoved(ctx, r.Client, instance, false, "OperandTeardownPending", err.Error())
+		return ctrl.Result{}, fmt.Errorf("get validator DaemonSet %s: %w", key, err)
+	}
+	if apierrors.IsNotFound(err) || !metav1.IsControlledBy(validator, instance) {
+		return ctrl.Result{}, setOperandsRemoved(ctx, r.Client, instance, true, "TeardownComplete", "ClusterPolicy validator DaemonSet removed. Remaining operands are removed by garbage collection.")
+	}
+
+	if err := setOperandsRemoved(ctx, r.Client, instance, false, "OperandTeardownPending", fmt.Sprintf("Waiting for validator DaemonSet %s to terminate", key)); err != nil {
+		return ctrl.Result{}, err
+	}
+	if validator.DeletionTimestamp.IsZero() {
+		if err := r.Delete(ctx, validator, client.PropagationPolicy(metav1.DeletePropagationForeground), client.Preconditions{UID: &validator.UID}); err != nil && !apierrors.IsNotFound(err) {
+			_ = setOperandsRemoved(ctx, r.Client, instance, false, "OperandTeardownPending", err.Error())
+			return ctrl.Result{}, fmt.Errorf("delete validator DaemonSet %s: %w", key, err)
+		}
+	}
+	return ctrl.Result{RequeueAfter: lifecycleRetry}, nil
 }
 
 // clusterPolicyNotReadyMessage formats a condition message with operand states and additional not-ready reasons.

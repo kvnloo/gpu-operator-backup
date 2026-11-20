@@ -100,6 +100,10 @@ func (r *GPUClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.reconcileDelete(ctx, instance)
 	}
 
+	if err := utils.EnsureFinalizer(ctx, r.Client, instance, nodeCleanupFinalizer); err != nil {
+		return ctrl.Result{}, fmt.Errorf("add node cleanup finalizer: %w", err)
+	}
+
 	if err := utils.EnsureFinalizer(ctx, r.Client, instance, gpuClusterFinalizer); err != nil {
 		return ctrl.Result{}, fmt.Errorf("error adding finalizer to GPUCluster %s: %w", req.NamespacedName, err)
 	}
@@ -233,7 +237,18 @@ func (r *GPUClusterReconciler) reconcileDelete(ctx context.Context, instance *nv
 	logger := log.FromContext(ctx)
 
 	if !controllerutil.ContainsFinalizer(instance, gpuClusterFinalizer) {
-		return ctrl.Result{}, nil
+		if !controllerutil.ContainsFinalizer(instance, nodeCleanupFinalizer) || operandsRemovedTrue(instance) {
+			return ctrl.Result{}, nil
+		}
+		// The claim drain is complete. Existing DRA Pods keep device-plugin Pods
+		// off their nodes through anti-affinity while garbage collection runs.
+		return ctrl.Result{}, setOperandsRemoved(ctx, r.Client, instance, true, "TeardownComplete", "GPUCluster claim consumers drained. Remaining operands are removed by garbage collection.")
+	}
+
+	if controllerutil.ContainsFinalizer(instance, nodeCleanupFinalizer) {
+		if err := setOperandsRemoved(ctx, r.Client, instance, false, "OperandTeardownPending", "Draining GPUCluster claim consumers"); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	dsList := &appsv1.DaemonSetList{}
@@ -255,14 +270,19 @@ func (r *GPUClusterReconciler) reconcileDelete(ctx context.Context, instance *nv
 		}
 	}
 	if len(draining) > 0 {
-		r.recorder.Eventf(instance, nil, corev1.EventTypeNormal, "DrainingClaimConsumers", "Delete",
-			"Waiting for ResourceClaim-consuming DaemonSet(s) to terminate: %s", strings.Join(draining, ", "))
+		if r.recorder != nil {
+			r.recorder.Eventf(instance, nil, corev1.EventTypeNormal, "DrainingClaimConsumers", "Delete",
+				"Waiting for ResourceClaim-consuming DaemonSet(s) to terminate: %s", strings.Join(draining, ", "))
+		}
 		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 	}
 
 	controllerutil.RemoveFinalizer(instance, gpuClusterFinalizer)
 	if err := r.Update(ctx, instance); err != nil {
 		return ctrl.Result{}, fmt.Errorf("error removing finalizer: %w", err)
+	}
+	if controllerutil.ContainsFinalizer(instance, nodeCleanupFinalizer) {
+		return ctrl.Result{RequeueAfter: lifecycleRetry}, nil
 	}
 	return ctrl.Result{}, nil
 }
