@@ -37,12 +37,14 @@ import (
 
 	gpuv1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1"
 	gpu "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
+	"github.com/NVIDIA/gpu-operator/internal/allocator"
 	"github.com/NVIDIA/gpu-operator/internal/consts"
 )
 
 func testSourceCP() *gpuv1.ClusterPolicy {
 	cp := &gpuv1.ClusterPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cp", UID: "cp-uid", CreationTimestamp: metav1.NewTime(time.Unix(1, 0)), Finalizers: []string{nodeCleanupFinalizer}}}
 	cp.Spec.Driver.Enabled = new(false)
+	cp.Status.Conditions = []metav1.Condition{{Type: nodeSelectionInitialized, Status: metav1.ConditionTrue, Reason: "AdoptionComplete"}}
 	return cp
 }
 func testSourceGC() *gpu.GPUCluster {
@@ -57,7 +59,7 @@ func lifecycleClient(t *testing.T, objects ...client.Object) client.Client {
 	require.NoError(t, gpuv1.AddToScheme(scheme))
 	require.NoError(t, gpu.AddToScheme(scheme))
 	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(&gpuv1.ClusterPolicy{}, &gpu.GPUCluster{})
-	builder.WithIndex(&corev1.Pod{}, podNodeNameIndexKey, func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} })
+	builder.WithIndex(&corev1.Pod{}, podNodeNameIndexKey, podNodeNameIndexer)
 	return builder.Build()
 }
 
@@ -72,8 +74,9 @@ func deleteSource(t *testing.T, c client.Client, obj client.Object) {
 
 func TestClusterPolicyDeletionWaitsForNodeCleanupObservation(t *testing.T) {
 	cp := testSourceCP()
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node", Labels: map[string]string{}, Annotations: map[string]string{}}}
-	node.Labels["nvidia.com/gpu.deploy.device-plugin"] = "paused-for-driver-upgrade"
+	node := selectedNode(allocator.DP)
+	node.Labels[devicePluginDeployLabelKey] = "paused-for-driver-upgrade"
+	node.Labels[allocator.ModeLabel] = allocator.DRA
 	node.Labels["nvidia.com/gpu.deploy.operator-validator"] = "true"
 	node.Labels["nvidia.com/gpu.deploy.dcgm-exporter"] = "false"
 	node.Labels[consts.NVIDIADriverOwnerLabel] = "driver"
@@ -86,10 +89,16 @@ func TestClusterPolicyDeletionWaitsForNodeCleanupObservation(t *testing.T) {
 	other := &appsv1.DaemonSet{ObjectMeta: ownedMeta("device-plugin", "ClusterPolicy", cp)}
 	c := lifecycleClient(t, cp, node, ds, pod, other)
 	deleteSource(t, c, cp)
+	// The terminating source reserves the node until its placement is cleared.
+	nlc := &nodeLabelingController{client: c, clusterPolicy: cp, gpuCluster: testSourceGC()}
+	changed, err := nlc.reconcileNodeAllocator(t.Context(), node)
+	require.NoError(t, err)
+	require.False(t, changed)
 
-	// The informer has yet to observe the deploy labels on this Node.
+	// The informer has yet to observe the stack placement on this Node.
 	stale := node.DeepCopy()
 	stale.Labels = nil
+	delete(stale.Annotations, allocator.SelectionAnnotation)
 	cached := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if nodes, ok := list.(*corev1.NodeList); ok {
@@ -100,13 +109,15 @@ func TestClusterPolicyDeletionWaitsForNodeCleanupObservation(t *testing.T) {
 		},
 	})
 	r := &NodeLabelingReconciler{Client: cached, APIReader: c}
-	_, err := r.reconcileDeletedStackCleanup(t.Context())
+	_, err = r.reconcileDeletedStackCleanup(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp))
 	require.Contains(t, cp.Finalizers, nodeCleanupFinalizer, "a successful patch is not observation")
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
-	require.NotContains(t, node.Labels, "nvidia.com/gpu.deploy.device-plugin")
+	require.NotContains(t, node.Annotations, allocator.SelectionAnnotation)
+	require.NotContains(t, node.Labels, devicePluginDeployLabelKey)
 	require.NotContains(t, node.Labels, "nvidia.com/gpu.deploy.operator-validator")
+	require.Equal(t, allocator.DRA, node.Labels[allocator.ModeLabel])
 	require.Equal(t, "false", node.Labels["nvidia.com/gpu.deploy.dcgm-exporter"])
 	require.Equal(t, "false", node.Labels[driverDeployLabelKey])
 	require.Equal(t, "true", node.Annotations[driverAutoUpgradeAnnotationKey])
@@ -120,11 +131,47 @@ func TestClusterPolicyDeletionWaitsForNodeCleanupObservation(t *testing.T) {
 	}
 }
 
+func TestCleanupRetriesPreserveSurvivingSelections(t *testing.T) {
+	for name, tc := range map[string]struct {
+		defaultStack  string
+		wantSelection string
+	}{
+		"unset default selects surviving DRA":    {wantSelection: allocator.DRA},
+		"device plugin default waits for source": {defaultStack: allocator.DP},
+		"DRA default selects surviving DRA":      {defaultStack: allocator.DRA, wantSelection: allocator.DRA},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp := testSourceCP()
+			gc := testSourceGC()
+			node := selectedNode(allocator.DP)
+			node.Labels[devicePluginDeployLabelKey] = ""
+			c := lifecycleClient(t, cp, gc, node)
+			deleteSource(t, c, cp)
+
+			r := &NodeLabelingReconciler{Client: c, APIReader: c}
+			_, err := r.reconcileDeletedStackCleanup(t.Context())
+			require.NoError(t, err)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
+			// Surviving DRA may activate before the terminating CP disappears.
+			nlc := &nodeLabelingController{client: c, clusterPolicy: cp, gpuCluster: gc, defaultStack: tc.defaultStack}
+			_, err = nlc.reconcileNodeAllocator(t.Context(), node)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSelection, node.Annotations[allocator.SelectionAnnotation])
+			require.NoError(t, c.Update(t.Context(), node))
+			_, err = r.reconcileDeletedStackCleanup(t.Context())
+			require.NoError(t, err)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
+			require.Equal(t, tc.wantSelection, node.Annotations[allocator.SelectionAnnotation])
+			require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
+		})
+	}
+}
+
 func TestCleanupFailureAndRestart(t *testing.T) {
 	cp := testSourceCP()
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node", Labels: map[string]string{}, Annotations: map[string]string{}}}
+	node := selectedNode(allocator.DP)
 	// Cleanup includes nodes that no longer have discovery labels.
-	node.Labels = map[string]string{"nvidia.com/gpu.deploy.device-plugin": "true"}
+	node.Labels = map[string]string{devicePluginDeployLabelKey: "true"}
 	base := lifecycleClient(t, cp, node)
 	deleteSource(t, base, cp)
 
@@ -215,6 +262,126 @@ func TestGPUClusterCleansNodeLabelsAfterClaimDrain(t *testing.T) {
 		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(provider), provider))
 		require.True(t, provider.GetDeletionTimestamp().IsZero())
 	}
+}
+
+func TestAdoptionConditionIsObservedAndLatched(t *testing.T) {
+	cp := testSourceCP()
+	cp.Status.Conditions = nil
+	c := lifecycleClient(t, cp)
+	ready, err := observeStackPlacement(t.Context(), c, cp, "")
+	require.NoError(t, err)
+	require.False(t, ready)
+	actual := &gpuv1.ClusterPolicy{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(cp), actual))
+	require.True(t, nodeSelectionInitializedTrue(actual))
+	ready, err = observeStackPlacement(t.Context(), c, actual, allocator.DRA)
+	require.NoError(t, err)
+	require.True(t, ready)
+}
+
+func TestGPUClusterAdoptionInitializesRequiredState(t *testing.T) {
+	for name, tc := range map[string]struct {
+		initial   gpu.State
+		wantState gpu.State
+	}{
+		"initializes missing state": {wantState: gpu.NotReady},
+		"preserves ready state":     {initial: gpu.Ready, wantState: gpu.Ready},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gc := testSourceGC()
+			gc.Status.State = tc.initial
+			c := lifecycleClient(t, gc)
+			observed, err := observeStackPlacement(t.Context(), c, gc, "")
+			require.NoError(t, err)
+			require.False(t, observed)
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(gc), gc))
+			require.True(t, nodeSelectionInitializedTrue(gc))
+			require.Equal(t, tc.wantState, gc.Status.State)
+		})
+	}
+}
+
+func TestModeCannotBypassTerminatingSource(t *testing.T) {
+	for stack, tc := range map[string]struct {
+		requestedMode string
+		deployLabel   string
+	}{
+		allocator.DP:  {allocator.DRA, devicePluginDeployLabelKey},
+		allocator.DRA: {allocator.DP, draDriverDeployLabelKey},
+	} {
+		t.Run(stack, func(t *testing.T) {
+			node := selectedNode(stack)
+			node.Labels[allocator.ModeLabel] = tc.requestedMode
+			node.Labels[commonGPULabelKey] = "false"
+			node.Labels[tc.deployLabel] = "true"
+			deletedAt := metav1.Now()
+			nlc := &nodeLabelingController{}
+			if stack == allocator.DP {
+				nlc.clusterPolicy = testSourceCP()
+				nlc.clusterPolicy.DeletionTimestamp = &deletedAt
+			} else {
+				nlc.gpuCluster = testSourceGC()
+				nlc.gpuCluster.DeletionTimestamp = &deletedAt
+			}
+			changed, err := nlc.reconcileNodeAllocator(t.Context(), node)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Equal(t, stack, node.Annotations[allocator.SelectionAnnotation])
+			require.Equal(t, "true", node.Labels[tc.deployLabel])
+		})
+	}
+}
+
+func TestCleanupPatchConflictPreservesConcurrentMode(t *testing.T) {
+	cp := testSourceCP()
+	node := selectedNode(allocator.DP)
+	base := lifecycleClient(t, cp, node)
+	deleteSource(t, base, cp)
+
+	racing := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, p client.Patch, opts ...client.PatchOption) error {
+		if _, ok := obj.(*corev1.Node); ok {
+			latest := &corev1.Node{}
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), latest))
+			latest.Labels[allocator.ModeLabel] = allocator.DRA
+			require.NoError(t, c.Update(ctx, latest))
+		}
+		return c.Patch(ctx, obj, p, opts...)
+	}})
+	r := &NodeLabelingReconciler{Client: racing, APIReader: base}
+	pending, err := r.reconcileDeletedStackCleanup(t.Context())
+	require.NoError(t, err)
+	require.True(t, pending)
+	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(cp), cp))
+	require.Contains(t, cp.Finalizers, nodeCleanupFinalizer)
+	r.Client = base
+	_, err = r.reconcileDeletedStackCleanup(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(node), node))
+	require.Equal(t, allocator.DRA, node.Labels[allocator.ModeLabel])
+	require.NotContains(t, node.Annotations, allocator.SelectionAnnotation)
+}
+
+func TestSimultaneousSourceDeletionConverges(t *testing.T) {
+	cp := testSourceCP()
+	gc := testSourceGC()
+	node := selectedNode(allocator.DRA)
+	node.Labels[devicePluginDeployLabelKey] = "true"
+	node.Labels[draDriverDeployLabelKey] = "false"
+	c := lifecycleClient(t, cp, gc, node)
+	deleteSource(t, c, cp)
+	deleteSource(t, c, gc)
+
+	r := &NodeLabelingReconciler{Client: c, APIReader: c}
+	for range 4 {
+		_, err := r.reconcileDeletedStackCleanup(t.Context())
+		require.NoError(t, err)
+	}
+	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
+	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(gc), gc)))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
+	require.NotContains(t, node.Labels, devicePluginDeployLabelKey)
+	require.Equal(t, "false", node.Labels[draDriverDeployLabelKey])
+	require.NotContains(t, node.Annotations, allocator.SelectionAnnotation)
 }
 
 func TestSourceDeletionDoesNotStopIndependentDriverAssignment(t *testing.T) {
