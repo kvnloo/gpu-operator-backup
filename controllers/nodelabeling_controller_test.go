@@ -40,13 +40,9 @@ import (
 
 	gpuv1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1"
 	nvidiav1alpha1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
+	"github.com/NVIDIA/gpu-operator/internal/allocator"
 	"github.com/NVIDIA/gpu-operator/internal/consts"
 )
-
-// podNodeNameIndexer mirrors the manager's spec.nodeName pod index for fake clients.
-func podNodeNameIndexer(obj client.Object) []string {
-	return []string{obj.(*corev1.Pod).Spec.NodeName}
-}
 
 // mergeLabels merges multiple label maps into one (last write wins).
 func mergeLabels(labels ...map[string]string) map[string]string {
@@ -65,7 +61,7 @@ func TestNodeLabelingReconcileDefersDependentOperationsAfterGPULabelChanges(t *t
 	require.NoError(t, nvidiav1alpha1.AddToScheme(scheme))
 
 	clusterPolicy := &gpuv1.ClusterPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy", Finalizers: []string{nodeCleanupFinalizer}},
 		Spec: gpuv1.ClusterPolicySpec{
 			Driver: gpuv1.DriverSpec{
 				UseNvidiaDriverCRD: new(true),
@@ -89,6 +85,7 @@ func TestNodeLabelingReconcileDefersDependentOperationsAfterGPULabelChanges(t *t
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(clusterPolicy, driver, node).
+		WithIndex(&corev1.Pod{}, podNodeNameIndexKey, podNodeNameIndexer).
 		Build()
 
 	reconciler := &NodeLabelingReconciler{
@@ -122,7 +119,7 @@ func TestNodeLabelingReconcileDoesNotDeferDependentOperationsForStateLabelChange
 	require.NoError(t, nvidiav1alpha1.AddToScheme(scheme))
 
 	clusterPolicy := &gpuv1.ClusterPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy", Finalizers: []string{nodeCleanupFinalizer}},
 		Spec: gpuv1.ClusterPolicySpec{
 			Driver: gpuv1.DriverSpec{
 				UseNvidiaDriverCRD: new(true),
@@ -147,6 +144,7 @@ func TestNodeLabelingReconcileDoesNotDeferDependentOperationsForStateLabelChange
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(clusterPolicy, driver, node).
+		WithIndex(&corev1.Pod{}, podNodeNameIndexKey, podNodeNameIndexer).
 		Build()
 
 	reconciler := &NodeLabelingReconciler{
@@ -172,6 +170,14 @@ func TestNodeLabelUpdateReasonsDetectsLabelChanges(t *testing.T) {
 		new    map[string]string
 		assert func(*testing.T, nodeLabelUpdateReasons)
 	}{
+		{
+			name: "driver upgrade reaches validation",
+			old:  map[string]string{upgrade.GetUpgradeStateLabelKey(): upgrade.UpgradeStatePodRestartRequired},
+			new:  map[string]string{upgrade.GetUpgradeStateLabelKey(): upgrade.UpgradeStateValidationRequired},
+			assert: func(t *testing.T, reasons nodeLabelUpdateReasons) {
+				assert.True(t, reasons.driverUpgradeStateChanged)
+			},
+		},
 		{
 			name: "GPU common label changed",
 			old: map[string]string{
@@ -281,6 +287,17 @@ func TestNodeUpdateRequiresReconcileForDriverSelectors(t *testing.T) {
 			skipList:   true,
 			wantUpdate: true,
 		},
+		"allocator mode change skips driver lookup": {
+			oldLabels:  map[string]string{allocator.ModeLabel: allocator.DP},
+			newLabels:  map[string]string{allocator.ModeLabel: allocator.DRA},
+			skipList:   true,
+			wantUpdate: true,
+		},
+		"empty deploy label removal skips driver lookup": {
+			oldLabels:  map[string]string{draDriverDeployLabelKey: ""},
+			skipList:   true,
+			wantUpdate: true,
+		},
 		"deleting driver's selector ignored": {
 			oldLabels: map[string]string{waitLabel: "true"},
 			newLabels: map[string]string{waitLabel: "false"},
@@ -348,38 +365,31 @@ func TestNodeUpdateRequiresReconcileForDriverSelectors(t *testing.T) {
 	}
 }
 
-func TestLabelGPUNodesReturnsPartialUpdateCountOnPatchError(t *testing.T) {
+func TestLabelGPUNodesContinuesAfterPatchErrors(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 
-	patchErr := errors.New("patch failed")
+	firstErr := errors.New("first patch failed")
+	secondErr := errors.New("second patch failed")
 	patchCalls := 0
+	var nodes []client.Object
+	for _, name := range []string{"gpu-node-a", "gpu-node-b", "gpu-node-c"} {
+		nodes = append(nodes, &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Labels: map[string]string{"feature.node.kubernetes.io/pci-10de.present": "true"},
+		}})
+	}
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(
-			&corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "gpu-node-a",
-					Labels: map[string]string{
-						"feature.node.kubernetes.io/pci-10de.present": "true",
-					},
-				},
-			},
-			&corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "gpu-node-b",
-					Labels: map[string]string{
-						"feature.node.kubernetes.io/pci-10de.present": "true",
-					},
-				},
-			},
-		).
+		WithObjects(nodes...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				patchCalls++
-				if patchCalls == 2 {
-					return patchErr
+				switch patchCalls {
+				case 1:
+					return firstErr
+				case 2:
+					return secondErr
 				}
 				return c.Patch(ctx, obj, patch, opts...)
 			},
@@ -393,7 +403,9 @@ func TestLabelGPUNodesReturnsPartialUpdateCountOnPatchError(t *testing.T) {
 	}
 
 	result, err := nlc.labelGPUNodes(ctx)
-	require.ErrorIs(t, err, patchErr)
+	require.ErrorIs(t, err, firstErr)
+	require.ErrorIs(t, err, secondErr)
+	require.Equal(t, 3, patchCalls)
 	assert.Equal(t, 1, result.totalPatchedNodeCount)
 	assert.Equal(t, 1, result.gpuDiscoveryStateChangedNodeCount)
 }
@@ -781,7 +793,7 @@ func TestUpdateGPUStateLabels(t *testing.T) {
 			}
 			labels := mergeLabels(tc.initialLabels)
 			expectedLabels := mergeLabels(tc.expectedLabels)
-			nlc.updateGPUStateLabels(context.Background(), labels, "test-node")
+			nlc.updateGPUStateLabels(context.Background(), labels, "test-node", allocator.DP)
 			assert.Equal(t, expectedLabels, labels)
 		})
 	}
@@ -789,29 +801,30 @@ func TestUpdateGPUStateLabels(t *testing.T) {
 
 func TestUpdateGPUStateLabelsDispatch(t *testing.T) {
 	clusterPolicy := &gpuv1.ClusterPolicy{}
-	gpuCluster := &nvidiav1alpha1.GPUCluster{}
 
 	tests := []struct {
 		name           string
 		clusterPolicy  *gpuv1.ClusterPolicy
-		gpuCluster     *nvidiav1alpha1.GPUCluster
+		stack          string
 		initialLabels  map[string]string
 		expectedLabels map[string]string
 	}{
 		{
 			name:           "GPUCluster gets the DRA deploy labels",
-			gpuCluster:     gpuCluster,
+			stack:          allocator.DRA,
 			initialLabels:  map[string]string{commonGPULabelKey: commonGPULabelValue},
 			expectedLabels: mergeLabels(gpuClusterStateLabels),
 		},
 		{
 			name:           "ClusterPolicy gets the device-plugin deploy labels",
 			clusterPolicy:  clusterPolicy,
+			stack:          allocator.DP,
 			initialLabels:  map[string]string{commonGPULabelKey: commonGPULabelValue},
 			expectedLabels: mergeLabels(gpuStateLabels[gpuWorkloadConfigContainer]),
 		},
 		{
 			name:           "no labels added without common GPU label present",
+			stack:          allocator.DP,
 			initialLabels:  map[string]string{},
 			expectedLabels: map[string]string{},
 		},
@@ -822,12 +835,11 @@ func TestUpdateGPUStateLabelsDispatch(t *testing.T) {
 			nlc := &nodeLabelingController{
 				client:        fake.NewClientBuilder().WithIndex(&corev1.Pod{}, podNodeNameIndexKey, podNodeNameIndexer).Build(),
 				clusterPolicy: tc.clusterPolicy,
-				gpuCluster:    tc.gpuCluster,
 				logger:        logr.Discard(),
 			}
 			labels := tc.initialLabels
 			expected := mergeLabels(labels, tc.expectedLabels)
-			nlc.updateGPUStateLabels(context.Background(), labels, "test-node")
+			nlc.updateGPUStateLabels(context.Background(), labels, "test-node", tc.stack)
 			assert.Equal(t, expected, labels)
 		})
 	}
@@ -835,31 +847,30 @@ func TestUpdateGPUStateLabelsDispatch(t *testing.T) {
 
 func TestUpdateGPUStateLabelsModeSweep(t *testing.T) {
 	clusterPolicy := &gpuv1.ClusterPolicy{}
-	gpuCluster := &nvidiav1alpha1.GPUCluster{}
 	gpuBase := map[string]string{commonGPULabelKey: commonGPULabelValue}
 
 	tests := []struct {
 		name           string
 		clusterPolicy  *gpuv1.ClusterPolicy
-		gpuCluster     *nvidiav1alpha1.GPUCluster
+		stack          string
 		initialLabels  map[string]string
 		expectedLabels map[string]string
 	}{
 		{
 			name:           "GPUCluster sweeps container-config leftovers, keeps shared keys",
-			gpuCluster:     gpuCluster,
+			stack:          allocator.DRA,
 			initialLabels:  mergeLabels(gpuBase, gpuStateLabels[gpuWorkloadConfigContainer]),
 			expectedLabels: mergeLabels(gpuBase, gpuClusterStateLabels),
 		},
 		{
 			name:           "GPUCluster sweeps vm-passthrough leftovers",
-			gpuCluster:     gpuCluster,
+			stack:          allocator.DRA,
 			initialLabels:  mergeLabels(gpuBase, gpuStateLabels[gpuWorkloadConfigVMPassthrough]),
 			expectedLabels: mergeLabels(gpuBase, gpuClusterStateLabels),
 		},
 		{
 			name:          "GPUCluster sweeps vm-vgpu leftovers but keeps the vgpu-manager driver gate",
-			gpuCluster:    gpuCluster,
+			stack:         allocator.DRA,
 			initialLabels: mergeLabels(gpuBase, gpuStateLabels[gpuWorkloadConfigVMVgpu]),
 			expectedLabels: mergeLabels(gpuBase, gpuClusterStateLabels,
 				map[string]string{vgpuManagerDeployLabelKey: "true"}),
@@ -867,20 +878,21 @@ func TestUpdateGPUStateLabelsModeSweep(t *testing.T) {
 		{
 			name:           "ClusterPolicy sweeps DRA leftovers",
 			clusterPolicy:  clusterPolicy,
+			stack:          allocator.DP,
 			initialLabels:  mergeLabels(gpuBase, gpuClusterStateLabels),
 			expectedLabels: mergeLabels(gpuBase, gpuStateLabels[gpuWorkloadConfigContainer]),
 		},
 		{
-			name:       "sweep never touches values of the node's own stack keys",
-			gpuCluster: gpuCluster,
+			name:  "sweep never touches values of the node's own stack keys",
+			stack: allocator.DRA,
 			initialLabels: mergeLabels(gpuBase,
 				map[string]string{draDriverDeployLabelKey: "paused-for-driver-upgrade"}),
 			expectedLabels: mergeLabels(gpuBase, gpuClusterStateLabels,
 				map[string]string{draDriverDeployLabelKey: "paused-for-driver-upgrade"}),
 		},
 		{
-			name:       "sweep removes only other-stack keys, sparing unrecognized keys and the operands kill switch",
-			gpuCluster: gpuCluster,
+			name:  "sweep removes only other-stack keys, sparing unrecognized keys and the operands kill switch",
+			stack: allocator.DRA,
 			initialLabels: mergeLabels(gpuBase, map[string]string{
 				"nvidia.com/gpu.deploy.nvsm": "true",
 				migManagerLabelKey:           "true",
@@ -900,11 +912,10 @@ func TestUpdateGPUStateLabelsModeSweep(t *testing.T) {
 			nlc := &nodeLabelingController{
 				client:        fake.NewClientBuilder().WithIndex(&corev1.Pod{}, podNodeNameIndexKey, podNodeNameIndexer).Build(),
 				clusterPolicy: tc.clusterPolicy,
-				gpuCluster:    tc.gpuCluster,
 				logger:        logr.Discard(),
 			}
 			labels := mergeLabels(tc.initialLabels)
-			nlc.updateGPUStateLabels(context.Background(), labels, "test-node")
+			nlc.updateGPUStateLabels(context.Background(), labels, "test-node", tc.stack)
 			assert.Equal(t, tc.expectedLabels, labels)
 		})
 	}
@@ -955,10 +966,28 @@ func TestDeferDRAPluginRemoval(t *testing.T) {
 			logger:        logr.Discard(),
 		}
 		labels := flippedNodeLabels()
-		nlc.updateGPUStateLabels(context.Background(), labels, "test-node")
+		nlc.updateGPUStateLabels(context.Background(), labels, "test-node", allocator.DP)
 		assert.Equal(t, "true", labels[draDriverDeployLabelKey], "plugin label must survive while claim pods remain")
 		assert.NotContains(t, labels, draValidatorDeployLabelKey, "claim-holder operand labels sweep immediately")
 		assert.True(t, nlc.draPluginRemovalDeferred)
+	})
+
+	t.Run("DRA extended resource keeps the plugin until the pod is gone", func(t *testing.T) {
+		pod := claimPod.DeepCopy()
+		pod.Spec.ResourceClaims = nil
+		pod.Status.ExtendedResourceClaimStatus = &corev1.PodExtendedResourceClaimStatus{ResourceClaimName: gpuClaim.Name}
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithIndex(&corev1.Pod{}, podNodeNameIndexKey, podNodeNameIndexer).
+			WithObjects(gpuClaim, pod).Build()
+		nlc := &nodeLabelingController{client: c, clusterPolicy: &gpuv1.ClusterPolicy{}, logger: logr.Discard()}
+		labels := flippedNodeLabels()
+
+		nlc.updateGPUStateLabels(t.Context(), labels, "test-node", allocator.DP)
+		require.Equal(t, "true", labels[draDriverDeployLabelKey])
+
+		require.NoError(t, c.Delete(t.Context(), pod))
+		nlc.updateGPUStateLabels(t.Context(), labels, "test-node", allocator.DP)
+		require.NotContains(t, labels, draDriverDeployLabelKey)
 	})
 
 	t.Run("admin-access claim pod defers plugin label removal", func(t *testing.T) {
@@ -976,7 +1005,7 @@ func TestDeferDRAPluginRemoval(t *testing.T) {
 			logger:        logr.Discard(),
 		}
 		labels := flippedNodeLabels()
-		nlc.updateGPUStateLabels(context.Background(), labels, "test-node")
+		nlc.updateGPUStateLabels(context.Background(), labels, "test-node", allocator.DP)
 		assert.Equal(t, "true", labels[draDriverDeployLabelKey], "plugin label must survive while admin-claim pods remain")
 		assert.True(t, nlc.draPluginRemovalDeferred)
 	})
@@ -988,7 +1017,7 @@ func TestDeferDRAPluginRemoval(t *testing.T) {
 			logger:        logr.Discard(),
 		}
 		labels := flippedNodeLabels()
-		nlc.updateGPUStateLabels(context.Background(), labels, "test-node")
+		nlc.updateGPUStateLabels(context.Background(), labels, "test-node", allocator.DP)
 		assert.NotContains(t, labels, draDriverDeployLabelKey)
 		assert.False(t, nlc.draPluginRemovalDeferred)
 	})
@@ -1004,7 +1033,7 @@ func TestDeferDRAPluginRemoval(t *testing.T) {
 			logger:        logr.Discard(),
 		}
 		labels := flippedNodeLabels()
-		nlc.updateGPUStateLabels(context.Background(), labels, "test-node")
+		nlc.updateGPUStateLabels(context.Background(), labels, "test-node", allocator.DP)
 		assert.Equal(t, "true", labels[draDriverDeployLabelKey])
 		assert.True(t, nlc.draPluginRemovalDeferred)
 	})
@@ -1403,7 +1432,8 @@ func TestReconcileGPUClusterNodeLabels(t *testing.T) {
 		require.NoError(t, corev1.AddToScheme(scheme))
 		require.NoError(t, gpuv1.AddToScheme(scheme))
 		require.NoError(t, nvidiav1alpha1.AddToScheme(scheme))
-		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+			WithIndex(&corev1.Pod{}, podNodeNameIndexKey, podNodeNameIndexer).Build()
 		return &NodeLabelingReconciler{Client: c, Scheme: scheme, Log: logr.Discard()}, c
 	}
 	gpuNode := func() *corev1.Node {
@@ -1414,7 +1444,7 @@ func TestReconcileGPUClusterNodeLabels(t *testing.T) {
 	}
 
 	t.Run("GPUCluster present and no ClusterPolicy labels the GPU node with DRA stack", func(t *testing.T) {
-		gc := &nvidiav1alpha1.GPUCluster{ObjectMeta: metav1.ObjectMeta{Name: "config"}}
+		gc := &nvidiav1alpha1.GPUCluster{ObjectMeta: metav1.ObjectMeta{Name: "config", Finalizers: []string{nodeCleanupFinalizer}}}
 		r, c := newReconciler(gc, gpuNode())
 
 		_, err := r.Reconcile(context.Background(), reconcile.Request{})
@@ -1430,7 +1460,7 @@ func TestReconcileGPUClusterNodeLabels(t *testing.T) {
 	})
 
 	t.Run("ClusterPolicy present and no GPUCluster labels the GPU node with device-plugin stack", func(t *testing.T) {
-		cp := &gpuv1.ClusterPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy"}}
+		cp := &gpuv1.ClusterPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy", Finalizers: []string{nodeCleanupFinalizer}}}
 		r, c := newReconciler(cp, gpuNode())
 
 		_, err := r.Reconcile(context.Background(), reconcile.Request{})
@@ -1497,7 +1527,8 @@ func TestSourcePredicates(t *testing.T) {
 			update: func(cp *gpuv1.ClusterPolicy) { cp.Finalizers = []string{"example.com/cleanup"} },
 		},
 		"cleanup finalizer added": {
-			update: func(cp *gpuv1.ClusterPolicy) { cp.Finalizers = []string{nodeCleanupFinalizer} },
+			update:     func(cp *gpuv1.ClusterPolicy) { cp.Finalizers = []string{nodeCleanupFinalizer} },
+			labelWatch: true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
