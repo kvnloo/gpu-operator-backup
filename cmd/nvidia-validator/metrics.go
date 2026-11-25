@@ -31,9 +31,6 @@ import (
 	promcli "github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 const (
@@ -186,21 +183,6 @@ func (nm *NodeMetrics) watchDevicePluginValidation() {
 	p := &Plugin{
 		ctx: nm.ctx,
 	}
-
-	kubeConfig, err := rest.InClusterConfig()
-	if err != nil {
-		log.Errorf("metrics: DevicePlugin validation: Error getting config cluster - %s\n", err.Error())
-		return
-	}
-
-	kubeClient, err := kubernetes.NewForConfig(kubeConfig)
-	if err != nil {
-		log.Errorf("metrics: DevicePlugin validation: Error getting k8s client - %s\n", err.Error())
-		return
-	}
-
-	// update k8s client for the plugin
-	p.setKubeClient(kubeClient)
 	log.Printf("metrics: DevicePlugin validation: node name is %s", nodeNameFlag)
 
 	prevCount := int64(-2)
