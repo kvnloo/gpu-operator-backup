@@ -167,6 +167,15 @@ func devicePluginOnlyStateLabelKeys() map[string]bool {
 	return keys
 }
 
+// gpuClusterStateLabelKeys returns the deploy-label keys the GPUCluster stack sets on a node.
+func gpuClusterStateLabelKeys() map[string]bool {
+	keys := make(map[string]bool, len(gpuClusterStateLabels))
+	for key := range gpuClusterStateLabels {
+		keys[key] = true
+	}
+	return keys
+}
+
 var gpuNodeLabels = map[string]string{
 	"feature.node.kubernetes.io/pci-10de.present":      "true",
 	"feature.node.kubernetes.io/pci-0302_10de.present": "true",
