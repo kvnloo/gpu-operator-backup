@@ -553,8 +553,8 @@ func TestDRADriverRenderComputeDomains(t *testing.T) {
 		kinds[o.GetKind()]++
 		names[o.GetKind()+"/"+o.GetName()] = true
 	}
-	// gpu + mig + vfio + compute-domain-daemon + compute-domain-default-channel
-	assert.Equal(t, 5, kinds["DeviceClass"])
+	// gpu + mig + vfio + compute-domain-daemon + both channel classes
+	assert.Equal(t, 6, kinds["DeviceClass"])
 	assert.True(t, names["DeviceClass/compute-domain-daemon.nvidia.com"])
 	assert.True(t, names["DeviceClass/compute-domain-default-channel.nvidia.com"])
 	// compute-domain controller Deployment + its SA/RBAC and the daemon SA/RBAC
@@ -621,6 +621,7 @@ func TestDRADriverComputeDomainsContainerAndController(t *testing.T) {
 	assert.Equal(t, "51515", envMap(cd.Env)["HEALTHCHECK_PORT"])
 
 	dep := findDeployment(t, objs)
+	assert.Equal(t, appsv1.RecreateDeploymentStrategyType, dep.Spec.Strategy.Type)
 	depCtr := dep.Spec.Template.Spec.Containers[0]
 	assert.Equal(t, "nvcr.io/nvidia/k8s-dra-driver-gpu:v0.1.0", depCtr.Image)
 	assert.Equal(t, "nvidia-dra-driver-controller", dep.Spec.Template.Spec.ServiceAccountName)

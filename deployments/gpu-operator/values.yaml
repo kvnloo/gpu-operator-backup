@@ -623,9 +623,9 @@ gpuCluster:
 # is managed by the GPUCluster CR (rendered only when
 # gpuCluster.deployCR=true).
 draDriver:
-  repository: nvcr.io/nvidia
+  repository: us-central1-docker.pkg.dev/k8s-staging-images/dra-driver-nvidia
   image: dra-driver-nvidia-gpu
-  version: v0.5.1
+  version: v0.6.0-dev-5da6f625
   imagePullPolicy: IfNotPresent
   imagePullSecrets: []
   # featureGates toggles DRA driver feature gates; rendered as FEATURE_GATES.
@@ -646,6 +646,26 @@ draDriver:
   # container.
   computeDomains:
     enabled: true
+    # These settings follow the DRA v0.6.0 development image above.
+    # Static IMEX is alpha and disabled unless its feature gates are enabled.
+    # Drain workloads and remove existing ComputeDomains before changing lifecycle.
+    imex:
+      # Empty uses mode, then perComputeDomain. Other values: static, hostManaged.
+      # static requires ComputeDomainDaemonSet and ComputeDomainChannelReservations;
+      # hostManaged requires HostManagedIMEXDaemon in draDriver.featureGates.
+      daemonLifecycle: ""
+      # Deprecated: driverManaged or hostManaged. Use daemonLifecycle instead.
+      mode: ""
+      # Deprecated and ignored; channels follow ComputeDomainChannelReservations.
+      isolation: ""
+      # Relative to the driver root; used only for hostManaged readiness checks.
+      hostSocketPath: /etc/nvidia-imex/imex_ctrl.sock
+      # Per-clique channel limit (1-2048). Channel reservations require at least
+      # two channels because channel 0 is reserved for legacy claims.
+      maxChannels: 2048
+      # nvidia-imex settings for perComputeDomain daemons. For static daemons,
+      # configure the administrator-managed ComputeDomainDaemonSet instead.
+      config: {}
     # controller overrides env/resources for the compute-domain controller Deployment.
     # Scheduling is opinionated and not configurable here. All fields are optional:
     controller: {}

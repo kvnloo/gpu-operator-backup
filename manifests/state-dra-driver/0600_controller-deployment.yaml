@@ -20,6 +20,9 @@ metadata:
   {{- end }}
 spec:
   replicas: 1
+  # Wait for the old controller to exit before another can allocate IMEX channels.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: nvidia-dra-driver-controller
@@ -98,6 +101,14 @@ spec:
           value: "4"
         - name: LOG_VERBOSITY_CD_DAEMON
           value: "4"
+        - name: IMEX_DAEMON_LIFECYCLE
+          value: {{ .DRADriver.IMEXDaemonLifecycle | quote }}
+        - name: IMEX_MAX_CHANNELS
+          value: {{ .DRADriver.IMEXMaxChannels | quote }}
+        {{- if .DRADriver.Spec.ComputeDomains.IMEX.Config }}
+        - name: IMEX_CONFIG_OVERRIDES
+          value: {{ .DRADriver.IMEXConfigOverrides | quote }}
+        {{- end }}
         - name: POD_NAME
           valueFrom:
             fieldRef:
@@ -131,8 +142,10 @@ spec:
           value: {{ convertStringMapToCommaSeparatedString .FeatureGates | quote }}
         {{- end }}
         {{- range $controller.Env }}
+        {{- if and (ne .Name "IMEX_MODE") (ne .Name "IMEX_DAEMON_LIFECYCLE") }}
         - name: {{ .Name }}
           value: {{ .Value | quote }}
+        {{- end }}
         {{- end }}
         {{- if $controller.Resources }}
         resources: {{ $controller.Resources | toJson }}

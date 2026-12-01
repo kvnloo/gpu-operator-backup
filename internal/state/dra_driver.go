@@ -19,6 +19,8 @@ package state
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -196,6 +198,10 @@ func (s *stateDRADriver) getManifestObjects(ctx context.Context, cr *nvidiav1alp
 // image (from the CR, falling back to DRA_DRIVER_IMAGE) and the init-container image
 // (the gpu-operator image carrying nvidia-validator, from VALIDATOR_IMAGE).
 func getDRADriverSpec(spec *nvidiav1alpha1.DRADriverSpec) (*draDriverSpec, error) {
+	lifecycle, err := resolveIMEXDaemonLifecycle(spec)
+	if err != nil {
+		return nil, err
+	}
 	imagePath, err := image.ImagePath(spec.Repository, spec.Image, spec.Version, draDriverImageEnvName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct DRA driver image path: %w", err)
@@ -212,13 +218,131 @@ func getDRADriverSpec(spec *nvidiav1alpha1.DRADriverSpec) (*draDriverSpec, error
 	if spec.IsComputeDomainsEnabled() {
 		resourceRequirements = append(resourceRequirements, spec.ComputeDomains.KubeletPlugin.Resources)
 	}
+	hostSocketPath := spec.ComputeDomains.IMEX.HostSocketPath
+	if hostSocketPath == "" {
+		hostSocketPath = "/etc/nvidia-imex/imex_ctrl.sock"
+	}
+	maxChannels := int32(2048)
+	if spec.ComputeDomains.IMEX.MaxChannels != nil {
+		maxChannels = *spec.ComputeDomains.IMEX.MaxChannels
+	}
+	configOverrides := make([]string, 0, len(spec.ComputeDomains.IMEX.Config))
+	for key, value := range spec.ComputeDomains.IMEX.Config {
+		configOverrides = append(configOverrides, key+"="+value)
+	}
+	slices.Sort(configOverrides)
 
 	return &draDriverSpec{
 		Spec:                   spec,
 		ImagePath:              imagePath,
 		InitImagePath:          initImagePath,
 		InitContainerResources: maxResourceRequirements(resourceRequirements...),
+		IMEXDaemonLifecycle:    lifecycle,
+		IMEXHostSocketPath:     hostSocketPath,
+		IMEXMaxChannels:        maxChannels,
+		IMEXConfigOverrides:    strings.Join(configOverrides, ","),
 	}, nil
+}
+
+//nolint:staticcheck // Resolve the deprecated IMEX mode for compatibility with existing values.
+func resolveIMEXDaemonLifecycle(spec *nvidiav1alpha1.DRADriverSpec) (string, error) {
+	domains := spec.ComputeDomains
+	imex := domains.IMEX
+	lifecycle := imex.DaemonLifecycle
+	mode := imex.Mode
+	if !spec.IsComputeDomainsEnabled() {
+		return "", nil
+	}
+	if lifecycle == "" && mode == "" {
+		var err error
+		lifecycle, err = resolveComputeDomainEnv("IMEX_DAEMON_LIFECYCLE", domains.Controller.Env, domains.KubeletPlugin.Env)
+		if err != nil {
+			return "", err
+		}
+		mode, err = resolveComputeDomainEnv("IMEX_MODE", domains.Controller.Env, domains.KubeletPlugin.Env)
+		if err != nil {
+			return "", err
+		}
+	}
+	if lifecycle == "" {
+		lifecycle = "perComputeDomain"
+		if mode == "hostManaged" {
+			lifecycle = "hostManaged"
+		}
+	}
+	switch mode {
+	case "", "driverManaged", "hostManaged":
+	default:
+		return "", fmt.Errorf("unknown IMEX mode %q", mode)
+	}
+	if mode == "hostManaged" && lifecycle != "hostManaged" {
+		return "", fmt.Errorf("IMEX mode=hostManaged conflicts with daemonLifecycle=%s; unset the deprecated mode or IMEX_MODE override", lifecycle)
+	}
+	switch lifecycle {
+	case "perComputeDomain":
+	case "static":
+		for _, gate := range []string{"ComputeDomainDaemonSet", "ComputeDomainChannelReservations"} {
+			if !spec.FeatureGates[gate] {
+				return "", fmt.Errorf("IMEX daemonLifecycle=static requires featureGates.%s=true", gate)
+			}
+		}
+	case "hostManaged":
+		if !spec.FeatureGates["HostManagedIMEXDaemon"] {
+			return "", fmt.Errorf("IMEX daemonLifecycle=hostManaged requires featureGates.HostManagedIMEXDaemon=true")
+		}
+	default:
+		return "", fmt.Errorf("unknown IMEX daemonLifecycle %q", lifecycle)
+	}
+	if spec.FeatureGates["ComputeDomainDaemonSet"] {
+		if !spec.FeatureGates["ComputeDomainChannelReservations"] {
+			return "", fmt.Errorf("featureGates.ComputeDomainDaemonSet requires ComputeDomainChannelReservations=true")
+		}
+		// These upstream gates default to true; an explicit false breaks static daemons.
+		for _, gate := range []string{"ComputeDomainCliques", "IMEXDaemonsWithDNSNames"} {
+			if enabled, set := spec.FeatureGates[gate]; set && !enabled {
+				return "", fmt.Errorf("featureGates.ComputeDomainDaemonSet requires %s=true", gate)
+			}
+		}
+	}
+	if imex.MaxChannels != nil {
+		if *imex.MaxChannels < 1 || *imex.MaxChannels > 2048 {
+			return "", fmt.Errorf("IMEX maxChannels must be between 1 and 2048")
+		}
+		if *imex.MaxChannels == 1 && spec.FeatureGates["ComputeDomainChannelReservations"] {
+			return "", fmt.Errorf("IMEX maxChannels must be at least 2 when ComputeDomainChannelReservations is enabled because channel 0 is reserved for legacy claims")
+		}
+	}
+	for key, value := range imex.Config {
+		// Settings use a comma-separated KEY=VALUE environment variable upstream.
+		if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "=,\r\n") || strings.ContainsAny(value, ",\r\n") {
+			return "", fmt.Errorf("IMEX config setting %q cannot be encoded as KEY=VALUE", key)
+		}
+		if strings.TrimSpace(key) == "IMEX_CMD_BIND_INTERFACE_IP" || strings.TrimSpace(key) == "IMEX_NODE_CONFIG_FILE" {
+			return "", fmt.Errorf("IMEX config setting %q is managed by the driver", key)
+		}
+	}
+	return lifecycle, nil
+}
+
+// Match the effective environment value when an operand lists the same key twice.
+// Both operands must agree because the lifecycle also controls shared resources.
+func resolveComputeDomainEnv(key string, controllerEnv, pluginEnv []nvidiav1.EnvVar) (string, error) {
+	lastValue := func(env []nvidiav1.EnvVar) string {
+		for _, entry := range slices.Backward(env) {
+			if entry.Name == key {
+				return entry.Value
+			}
+		}
+		return ""
+	}
+	controller, plugin := lastValue(controllerEnv), lastValue(pluginEnv)
+	if controller != "" && plugin != "" && controller != plugin {
+		return "", fmt.Errorf("conflicting %s overrides on the ComputeDomain controller and kubelet plugin; set imex.daemonLifecycle", key)
+	}
+	if controller != "" {
+		return controller, nil
+	}
+	return plugin, nil
 }
 
 func maxResourceRequirements(requirements ...*nvidiav1.ResourceRequirements) *nvidiav1.ResourceRequirements {

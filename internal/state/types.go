@@ -59,6 +59,10 @@ type draDriverSpec struct {
 	ImagePath              string
 	InitImagePath          string
 	InitContainerResources *nvidiav1.ResourceRequirements
+	IMEXDaemonLifecycle    string
+	IMEXHostSocketPath     string
+	IMEXMaxChannels        int32
+	IMEXConfigOverrides    string
 }
 
 // dcgmSpec is a wrapper of DCGMSpec with the resolved image path.

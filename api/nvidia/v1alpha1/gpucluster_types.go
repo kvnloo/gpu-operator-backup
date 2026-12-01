@@ -106,11 +106,52 @@ type DRADriverComputeDomainsSpec struct {
 	// +kubebuilder:default=true
 	Enabled *bool `json:"enabled,omitempty"`
 
+	// IMEX configures daemon management and channel reservations. Drain workloads and
+	// remove existing ComputeDomains before changing the daemon lifecycle.
+	IMEX DRADriverIMEXSpec `json:"imex,omitempty"`
+
 	// Controller configures the compute-domain controller Deployment.
 	Controller DRADriverControllerSpec `json:"controller,omitempty"`
 
 	// KubeletPlugin configures the kubelet-plugin workload for the computeDomains capability.
 	KubeletPlugin DRADriverKubeletPluginSpec `json:"kubeletPlugin,omitempty"`
+}
+
+// DRADriverIMEXSpec configures IMEX management by the compute-domain controller
+// and kubelet plugin. Static daemon settings belong to ComputeDomainDaemonSet.
+// +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'hostManaged' || !has(self.daemonLifecycle) || size(self.daemonLifecycle) == 0 || self.daemonLifecycle == 'hostManaged'",message="mode=hostManaged conflicts with daemonLifecycle; unset the deprecated mode"
+type DRADriverIMEXSpec struct {
+	// DaemonLifecycle selects who runs IMEX daemons. Static requires the
+	// ComputeDomainDaemonSet and ComputeDomainChannelReservations feature gates;
+	// hostManaged requires HostManagedIMEXDaemon. When empty, Mode decides,
+	// falling back to perComputeDomain.
+	// +kubebuilder:validation:Enum="";perComputeDomain;static;hostManaged
+	DaemonLifecycle string `json:"daemonLifecycle,omitempty"`
+
+	// Deprecated: use DaemonLifecycle. driverManaged maps to perComputeDomain;
+	// hostManaged maps to hostManaged and conflicts with any other explicit lifecycle.
+	// +kubebuilder:validation:Enum="";driverManaged;hostManaged
+	Mode string `json:"mode,omitempty"`
+
+	// Deprecated: ignored. Channel isolation follows the
+	// ComputeDomainChannelReservations feature gate and the ComputeDomain spec.
+	Isolation string `json:"isolation,omitempty"`
+
+	// HostSocketPath is the IMEX control socket path under the driver root.
+	// Only used with hostManaged to check readiness during claim preparation.
+	// +kubebuilder:default="/etc/nvidia-imex/imex_ctrl.sock"
+	HostSocketPath string `json:"hostSocketPath,omitempty"`
+
+	// MaxChannels bounds the IMEX channels assigned in each NVLink clique.
+	// Only used with the ComputeDomainChannelReservations feature gate.
+	// +kubebuilder:default=2048
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2048
+	MaxChannels *int32 `json:"maxChannels,omitempty"`
+
+	// Config overrides nvidia-imex settings for perComputeDomain daemons.
+	// Driver-managed connectivity settings cannot be overridden.
+	Config map[string]string `json:"config,omitempty"`
 }
 
 // DRADriverKubeletPluginSpec configures a DRA driver kubelet-plugin container. The gpus and
