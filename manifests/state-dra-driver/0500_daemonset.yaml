@@ -310,13 +310,19 @@ spec:
           value: {{ .ComputeDomainsHealthcheckPort | quote }}
         - name: GPU_CLIQUE_LABEL_ENABLED
           value: "true"
-        {{- if .FeatureGates }}
+        - name: IMEX_DAEMON_LIFECYCLE
+          value: {{ .DRADriver.IMEXDaemonLifecycle | quote }}
+        - name: IMEX_HOST_SOCKET_PATH
+          value: {{ .DRADriver.IMEXHostSocketPath | quote }}
+        {{- if .DRADriver.ComputeDomainPluginGates }}
         - name: FEATURE_GATES
-          value: {{ convertStringMapToCommaSeparatedString .FeatureGates | quote }}
+          value: {{ convertStringMapToCommaSeparatedString .DRADriver.ComputeDomainPluginGates | quote }}
         {{- end }}
         {{- range .DRADriver.Spec.ComputeDomains.KubeletPlugin.Env }}
+        {{- if and (ne .Name "IMEX_MODE") (ne .Name "IMEX_DAEMON_LIFECYCLE") (ne .Name "FEATURE_GATES") }}
         - name: {{ .Name }}
           value: {{ .Value | quote }}
+        {{- end }}
         {{- end }}
         {{- if gt .ComputeDomainsHealthcheckPort 0 }}
         startupProbe:

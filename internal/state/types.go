@@ -55,10 +55,16 @@ type gdrcopyDriverSpec struct {
 // draDriverSpec is a wrapper of DRADriverSpec with derived values used to render
 // the DRA driver containers and the driver-validation init container.
 type draDriverSpec struct {
-	Spec                   *nvidiav1alpha1.DRADriverSpec
-	ImagePath              string
-	InitImagePath          string
-	InitContainerResources *nvidiav1.ResourceRequirements
+	Spec                         *nvidiav1alpha1.DRADriverSpec
+	ImagePath                    string
+	InitImagePath                string
+	InitContainerResources       *nvidiav1.ResourceRequirements
+	IMEXDaemonLifecycle          string
+	IMEXHostSocketPath           string
+	IMEXMaxChannels              int32
+	IMEXConfigOverrides          string
+	ComputeDomainControllerGates map[string]bool
+	ComputeDomainPluginGates     map[string]bool
 }
 
 // dcgmSpec is a wrapper of DCGMSpec with the resolved image path.

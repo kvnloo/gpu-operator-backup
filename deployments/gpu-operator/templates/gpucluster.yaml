@@ -36,6 +36,9 @@ spec:
     {{- end }}
     computeDomains:
       enabled: {{ .Values.draDriver.computeDomains.enabled }}
+      {{- if .Values.draDriver.computeDomains.imex }}
+      imex: {{ toYaml .Values.draDriver.computeDomains.imex | nindent 8 }}
+      {{- end }}
       {{- if .Values.draDriver.computeDomains.controller }}
       controller: {{ toYaml .Values.draDriver.computeDomains.controller | nindent 8 }}
       {{- end }}

@@ -19,8 +19,12 @@ package state
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -189,6 +193,27 @@ func (s *stateDRADriver) getManifestObjects(ctx context.Context, cr *nvidiav1alp
 		ComputeDomainsHealthcheckPort: computeDomainsHealthcheckPort,
 	}
 
+	if cr.Spec.DRADriver.IsComputeDomainsEnabled() {
+		controllerDefaults, pluginDefaults, err := s.imexEnvironmentDefaults(ctx, renderData)
+		if err != nil {
+			return nil, err
+		}
+		if err := draDriverSpec.resolveIMEXChannelConfig(controllerDefaults, pluginDefaults); err != nil {
+			return nil, fmt.Errorf("invalid IMEX channel configuration: %w", err)
+		}
+	}
+
+	const reservations = "ComputeDomainChannelReservations"
+	if cr.Spec.DRADriver.IsComputeDomainsEnabled() &&
+		(draAlphaGateEnabled(draDriverSpec.ComputeDomainControllerGates, reservations) ||
+			draAlphaGateEnabled(draDriverSpec.ComputeDomainPluginGates, reservations)) {
+		// DeviceClass discovery is separate. Reservations need v1 ResourceClaims.
+		gvr := resourcev1.SchemeGroupVersion.WithResource("resourceclaims")
+		if _, err := s.client.RESTMapper().KindFor(gvr); err != nil {
+			return nil, fmt.Errorf("%s requires the cluster to serve resource.k8s.io/v1 ResourceClaims: %w", reservations, err)
+		}
+	}
+
 	return s.renderObjects(ctx, renderData)
 }
 
@@ -196,6 +221,10 @@ func (s *stateDRADriver) getManifestObjects(ctx context.Context, cr *nvidiav1alp
 // image (from the CR, falling back to DRA_DRIVER_IMAGE) and the init-container image
 // (the gpu-operator image carrying nvidia-validator, from VALIDATOR_IMAGE).
 func getDRADriverSpec(spec *nvidiav1alpha1.DRADriverSpec) (*draDriverSpec, error) {
+	lifecycle, err := resolveIMEXDaemonLifecycle(spec)
+	if err != nil {
+		return nil, err
+	}
 	imagePath, err := image.ImagePath(spec.Repository, spec.Image, spec.Version, draDriverImageEnvName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct DRA driver image path: %w", err)
@@ -212,13 +241,324 @@ func getDRADriverSpec(spec *nvidiav1alpha1.DRADriverSpec) (*draDriverSpec, error
 	if spec.IsComputeDomainsEnabled() {
 		resourceRequirements = append(resourceRequirements, spec.ComputeDomains.KubeletPlugin.Resources)
 	}
+	hostSocketPath := spec.ComputeDomains.IMEX.HostSocketPath
+	if hostSocketPath == "" {
+		hostSocketPath = "/etc/nvidia-imex/imex_ctrl.sock"
+	}
+	maxChannels := int32(2048)
+	if spec.ComputeDomains.IMEX.MaxChannels != nil {
+		maxChannels = *spec.ComputeDomains.IMEX.MaxChannels
+	}
+	configOverrides := make([]string, 0, len(spec.ComputeDomains.IMEX.Config))
+	for key, value := range spec.ComputeDomains.IMEX.Config {
+		configOverrides = append(configOverrides, key+"="+value)
+	}
+	slices.Sort(configOverrides)
 
 	return &draDriverSpec{
-		Spec:                   spec,
-		ImagePath:              imagePath,
-		InitImagePath:          initImagePath,
-		InitContainerResources: maxResourceRequirements(resourceRequirements...),
+		Spec:                         spec,
+		ImagePath:                    imagePath,
+		InitImagePath:                initImagePath,
+		InitContainerResources:       maxResourceRequirements(resourceRequirements...),
+		IMEXDaemonLifecycle:          lifecycle,
+		IMEXHostSocketPath:           hostSocketPath,
+		IMEXMaxChannels:              maxChannels,
+		IMEXConfigOverrides:          strings.Join(configOverrides, ","),
+		ComputeDomainControllerGates: spec.FeatureGates,
+		ComputeDomainPluginGates:     spec.FeatureGates,
 	}, nil
+}
+
+// imexEnvironmentDefaults uses the templates to get the preceding environment
+// without duplicating their defaults in Go. Only references need this extra render.
+func (s *stateDRADriver) imexEnvironmentDefaults(ctx context.Context, data *draDriverRenderData) (map[string]string, map[string]string, error) {
+	domains := data.DRADriver.Spec.ComputeDomains
+	hasReference := func(env []nvidiav1.EnvVar, key string) bool {
+		value, _ := lastEnvValue(env, key)
+		return strings.Contains(value, "$")
+	}
+	if !hasReference(domains.Controller.Env, "FEATURE_GATES") &&
+		!hasReference(domains.Controller.Env, "IMEX_MAX_CHANNELS") &&
+		!hasReference(domains.KubeletPlugin.Env, "FEATURE_GATES") {
+		return nil, nil, nil
+	}
+
+	defaults := *data.DRADriver
+	defaults.Spec = defaults.Spec.DeepCopy()
+	defaults.Spec.ComputeDomains.Controller.Env = nil
+	defaults.Spec.ComputeDomains.KubeletPlugin.Env = nil
+	renderData := *data
+	renderData.DRADriver = &defaults
+	objects, err := s.renderObjects(ctx, &renderData)
+	if err != nil {
+		return nil, nil, err
+	}
+	var controller, plugin map[string]string
+	for _, object := range objects {
+		if object.GetKind() != "Deployment" && object.GetKind() != "DaemonSet" {
+			continue
+		}
+		pod, _, err := unstructured.NestedMap(object.Object, "spec", "template", "spec")
+		if err != nil {
+			return nil, nil, err
+		}
+		var podSpec corev1.PodSpec
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(pod, &podSpec); err != nil {
+			return nil, nil, err
+		}
+		for _, container := range podSpec.Containers {
+			switch container.Name {
+			case "compute-domain":
+				controller = literalEnvValues(container.Env, data.Namespace)
+			case "compute-domains":
+				plugin = literalEnvValues(container.Env, data.Namespace)
+			}
+		}
+	}
+	return controller, plugin, nil
+}
+
+// literalEnvValues resolves the template environment entries available before pod creation.
+func literalEnvValues(env []corev1.EnvVar, namespace string) map[string]string {
+	values := make(map[string]string, len(env))
+	for _, entry := range env {
+		switch {
+		case entry.ValueFrom == nil:
+			values[entry.Name] = expandContainerEnv(entry.Value, values)
+		case entry.ValueFrom.FieldRef != nil && entry.ValueFrom.FieldRef.FieldPath == "metadata.namespace":
+			values[entry.Name] = namespace
+		}
+	}
+	return values
+}
+
+// resolveIMEXChannelConfig validates the effective feature gates and channel limit
+// before recording them for manifest rendering.
+func (d *draDriverSpec) resolveIMEXChannelConfig(controllerDefaults, pluginDefaults map[string]string) error {
+	domains := d.Spec.ComputeDomains
+	controllerEnv := expandIMEXEnv(domains.Controller.Env, controllerDefaults)
+	pluginEnv := expandIMEXEnv(domains.KubeletPlugin.Env, pluginDefaults)
+	controllerGates, err := resolveComputeDomainFeatureGates(controllerEnv, d.Spec.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("ComputeDomain controller: %w", err)
+	}
+	pluginGates, err := resolveComputeDomainFeatureGates(pluginEnv, d.Spec.FeatureGates)
+	if err != nil {
+		return fmt.Errorf("ComputeDomain kubelet plugin: %w", err)
+	}
+	if err := validateIMEXFeatureGates(d.IMEXDaemonLifecycle, controllerGates); err != nil {
+		return fmt.Errorf("ComputeDomain controller: %w", err)
+	}
+	if err := validateIMEXFeatureGates(d.IMEXDaemonLifecycle, pluginGates); err != nil {
+		return fmt.Errorf("ComputeDomain kubelet plugin: %w", err)
+	}
+	maxChannels := d.IMEXMaxChannels
+	if value, set := lastEnvValue(controllerEnv, "IMEX_MAX_CHANNELS"); set {
+		channels, err := strconv.ParseInt(value, 0, 32)
+		if err != nil {
+			return fmt.Errorf("invalid IMEX_MAX_CHANNELS override %q: %w", value, err)
+		}
+		maxChannels = int32(channels)
+	}
+	if maxChannels < 1 || maxChannels > 2048 {
+		return fmt.Errorf("IMEX maxChannels must be between 1 and 2048")
+	}
+	if maxChannels == 1 && draAlphaGateEnabled(controllerGates, "ComputeDomainChannelReservations") {
+		return fmt.Errorf("IMEX maxChannels must be at least 2 when ComputeDomainChannelReservations is enabled because channel 0 is reserved for legacy claims")
+	}
+	d.ComputeDomainControllerGates = controllerGates
+	d.ComputeDomainPluginGates = pluginGates
+	d.IMEXMaxChannels = maxChannels
+	return nil
+}
+
+// expandIMEXEnv expands overrides in container order so each entry can refer to
+// template defaults and earlier overrides.
+func expandIMEXEnv(env []nvidiav1.EnvVar, defaults map[string]string) []nvidiav1.EnvVar {
+	if defaults == nil {
+		return env
+	}
+	expanded := slices.Clone(env)
+	for i := range expanded {
+		entry := &expanded[i]
+		if entry.Name == "IMEX_MODE" || entry.Name == "IMEX_DAEMON_LIFECYCLE" {
+			continue // The rendered operands use the already resolved lifecycle.
+		}
+		entry.Value = expandContainerEnv(entry.Value, defaults)
+		defaults[entry.Name] = entry.Value
+	}
+	return expanded
+}
+
+// expandContainerEnv follows Kubernetes environment substitution rules.
+// It expands $(NAME) once, preserves unresolved references, and treats $$ as a literal dollar.
+func expandContainerEnv(value string, env map[string]string) string {
+	var out strings.Builder
+	for {
+		prefix, rest, found := strings.Cut(value, "$")
+		out.WriteString(prefix)
+		if !found {
+			break
+		}
+		if strings.HasPrefix(rest, "$") {
+			out.WriteByte('$')
+			value = rest[1:]
+			continue
+		}
+		if strings.HasPrefix(rest, "(") {
+			if name, after, ok := strings.Cut(rest[1:], ")"); ok {
+				if replacement, known := env[name]; known {
+					out.WriteString(replacement)
+				} else {
+					out.WriteString("$(" + name + ")")
+				}
+				value = after
+				continue
+			}
+		}
+		out.WriteByte('$')
+		value = rest
+	}
+	return out.String()
+}
+
+// resolveIMEXDaemonLifecycle resolves the shared lifecycle, falling back to
+// environment overrides when typed lifecycle and mode settings are absent.
+//
+//nolint:staticcheck // Resolve the deprecated IMEX mode for compatibility with existing values.
+func resolveIMEXDaemonLifecycle(spec *nvidiav1alpha1.DRADriverSpec) (string, error) {
+	domains := spec.ComputeDomains
+	imex := domains.IMEX
+	lifecycle := imex.DaemonLifecycle
+	mode := imex.Mode
+	if !spec.IsComputeDomainsEnabled() {
+		return "", nil
+	}
+	if lifecycle == "" && mode == "" {
+		var err error
+		lifecycle, err = resolveComputeDomainEnv("IMEX_DAEMON_LIFECYCLE", domains.Controller.Env, domains.KubeletPlugin.Env)
+		if err != nil {
+			return "", err
+		}
+		mode, err = resolveComputeDomainEnv("IMEX_MODE", domains.Controller.Env, domains.KubeletPlugin.Env)
+		if err != nil {
+			return "", err
+		}
+	}
+	if lifecycle == "" {
+		lifecycle = "perComputeDomain"
+		if mode == "hostManaged" {
+			lifecycle = "hostManaged"
+		}
+	}
+	switch mode {
+	case "", "driverManaged", "hostManaged":
+	default:
+		return "", fmt.Errorf("unknown IMEX mode %q", mode)
+	}
+	if mode == "hostManaged" && lifecycle != "hostManaged" {
+		return "", fmt.Errorf("IMEX mode=hostManaged conflicts with daemonLifecycle=%s; unset the deprecated mode or IMEX_MODE override", lifecycle)
+	}
+	switch lifecycle {
+	case "perComputeDomain", "static", "hostManaged":
+	default:
+		return "", fmt.Errorf("unknown IMEX daemonLifecycle %q", lifecycle)
+	}
+	for key, value := range imex.Config {
+		// Settings use a comma-separated KEY=VALUE environment variable upstream.
+		if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "=,\r\n") || strings.ContainsAny(value, ",\r\n") {
+			return "", fmt.Errorf("IMEX config setting %q cannot be encoded as KEY=VALUE", key)
+		}
+		if strings.TrimSpace(key) == "IMEX_CMD_BIND_INTERFACE_IP" || strings.TrimSpace(key) == "IMEX_NODE_CONFIG_FILE" {
+			return "", fmt.Errorf("IMEX config setting %q is managed by the driver", key)
+		}
+	}
+	return lifecycle, nil
+}
+
+// validateIMEXFeatureGates checks the lifecycle requirements and the
+// ComputeDomainDaemonSet dependencies for one driver operand.
+func validateIMEXFeatureGates(lifecycle string, gates map[string]bool) error {
+	switch lifecycle {
+	case "static":
+		for _, gate := range []string{"ComputeDomainDaemonSet", "ComputeDomainChannelReservations"} {
+			if !draAlphaGateEnabled(gates, gate) {
+				return fmt.Errorf("IMEX daemonLifecycle=static requires featureGates.%s=true", gate)
+			}
+		}
+	case "hostManaged":
+		if !draAlphaGateEnabled(gates, "HostManagedIMEXDaemon") {
+			return fmt.Errorf("IMEX daemonLifecycle=hostManaged requires featureGates.HostManagedIMEXDaemon=true")
+		}
+	}
+	if !draAlphaGateEnabled(gates, "ComputeDomainDaemonSet") {
+		return nil
+	}
+	if !draAlphaGateEnabled(gates, "ComputeDomainChannelReservations") {
+		return fmt.Errorf("featureGates.ComputeDomainDaemonSet requires ComputeDomainChannelReservations=true")
+	}
+	// These upstream gates default to true; an explicit false breaks static daemons.
+	for _, gate := range []string{"ComputeDomainCliques", "IMEXDaemonsWithDNSNames"} {
+		if enabled, set := gates[gate]; set && !enabled {
+			return fmt.Errorf("featureGates.ComputeDomainDaemonSet requires %s=true", gate)
+		}
+	}
+	return nil
+}
+
+// draAlphaGateEnabled uses AllAlpha as the default for an unset alpha gate.
+func draAlphaGateEnabled(gates map[string]bool, name string) bool {
+	if enabled, set := gates[name]; set {
+		return enabled
+	}
+	return gates["AllAlpha"]
+}
+
+// resolveComputeDomainFeatureGates treats an operand's FEATURE_GATES override
+// as a complete replacement for the generated gate list.
+func resolveComputeDomainFeatureGates(env []nvidiav1.EnvVar, defaults map[string]bool) (map[string]bool, error) {
+	value, set := lastEnvValue(env, "FEATURE_GATES")
+	if !set {
+		return defaults, nil
+	}
+	gates := map[string]bool{}
+	for entry := range strings.SplitSeq(value, ",") {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		gate, raw, found := strings.Cut(entry, "=")
+		enabled, err := strconv.ParseBool(strings.TrimSpace(raw))
+		gate = strings.TrimSpace(gate)
+		if !found || gate == "" || err != nil {
+			return nil, fmt.Errorf("invalid FEATURE_GATES entry %q; expected name=true or name=false", entry)
+		}
+		gates[gate] = enabled
+	}
+	return gates, nil
+}
+
+// resolveComputeDomainEnv finds a shared override. Both operands must agree
+// when they set the same key because the lifecycle also controls shared resources.
+func resolveComputeDomainEnv(key string, controllerEnv, pluginEnv []nvidiav1.EnvVar) (string, error) {
+	controller, _ := lastEnvValue(controllerEnv, key)
+	plugin, _ := lastEnvValue(pluginEnv, key)
+	if controller != "" && plugin != "" && controller != plugin {
+		return "", fmt.Errorf("conflicting %s overrides on the ComputeDomain controller and kubelet plugin; set imex.daemonLifecycle", key)
+	}
+	if controller != "" {
+		return controller, nil
+	}
+	return plugin, nil
+}
+
+// lastEnvValue returns the last matching entry, following Kubernetes precedence.
+func lastEnvValue(env []nvidiav1.EnvVar, key string) (string, bool) {
+	for _, entry := range slices.Backward(env) {
+		if entry.Name == key {
+			return entry.Value, true
+		}
+	}
+	return "", false
 }
 
 func maxResourceRequirements(requirements ...*nvidiav1.ResourceRequirements) *nvidiav1.ResourceRequirements {
