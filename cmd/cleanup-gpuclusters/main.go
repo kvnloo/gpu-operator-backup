@@ -27,6 +27,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -101,7 +102,10 @@ func runDeleteGPUCluster(ctx context.Context, name string) error {
 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	return deleteGPUCluster(ctx, k8sClient, name)
+}
 
+func deleteGPUCluster(ctx context.Context, k8sClient ctrlclient.Client, name string) error {
 	for {
 		cr := &nvidiav1alpha1.GPUCluster{}
 		if err := k8sClient.Get(ctx, ctrlclient.ObjectKey{Name: name}, cr); err != nil {
@@ -117,6 +121,9 @@ func runDeleteGPUCluster(ctx context.Context, name string) error {
 			}
 			return fmt.Errorf("failed to get GPUCluster %s: %w", name, err)
 		}
+		if err := checkStaticIMEXTeardown(ctx, k8sClient); err != nil {
+			return err
+		}
 		if cr.DeletionTimestamp.IsZero() {
 			logger.Infof("Deleting GPUCluster %s", name)
 			if err := k8sClient.Delete(ctx, cr); err != nil && !apierrors.IsNotFound(err) {
@@ -129,5 +136,22 @@ func runDeleteGPUCluster(ctx context.Context, name string) error {
 			return fmt.Errorf("timed out waiting for GPUCluster %s to be deleted: %w", name, ctx.Err())
 		case <-time.After(5 * time.Second):
 		}
+	}
+}
+
+// checkStaticIMEXTeardown keeps the DRA controller available to remove the
+// static IMEX DaemonSet and clear the configuration's finalizer.
+func checkStaticIMEXTeardown(ctx context.Context, k8sClient ctrlclient.Client) error {
+	config := &unstructured.Unstructured{}
+	config.SetAPIVersion("resource.nvidia.com/v1beta1")
+	config.SetKind("ComputeDomainDaemonSet")
+	err := k8sClient.Get(ctx, ctrlclient.ObjectKey{Name: "default"}, config)
+	switch {
+	case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("failed to check static IMEX teardown: %w", err)
+	default:
+		return fmt.Errorf("ComputeDomainDaemonSet/default still exists. Drain ComputeDomain workloads, delete the configuration, and wait for it to disappear before uninstalling")
 	}
 }

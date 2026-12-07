@@ -98,6 +98,8 @@ operator:
   cleanupCRD: false
   # upgrade CRD on chart upgrade, requires --disable-openapi-validation flag
   # to be passed during helm upgrade.
+  # The hook upgrades external DRA CRDs only when gpuCluster.deployCR=true.
+  # When managing GPUCluster outside Helm, apply the DRA CRDs separately.
   upgradeCRD: true
   tolerations:
   - key: "node-role.kubernetes.io/control-plane"
@@ -623,12 +625,14 @@ gpuCluster:
 # is managed by the GPUCluster CR (rendered only when
 # gpuCluster.deployCR=true).
 draDriver:
-  repository: nvcr.io/nvidia
+  repository: us-central1-docker.pkg.dev/k8s-staging-images/dra-driver-nvidia
   image: dra-driver-nvidia-gpu
-  version: v0.5.1
+  version: v0.6.0-dev-fcc79785
   imagePullPolicy: IfNotPresent
   imagePullSecrets: []
   # featureGates toggles DRA driver feature gates; rendered as FEATURE_GATES.
+  # Enable the specific gates you need. AllAlpha=true enables conflicting gates
+  # unless you explicitly disable them.
   # e.g. featureGates: {MPSSupport: true, NVMLDeviceHealthCheck: true}
   featureGates: {}
   # gpus configures the gpu.nvidia.com / mig.nvidia.com / vfio.gpu.nvidia.com
@@ -646,6 +650,16 @@ draDriver:
   # container.
   computeDomains:
     enabled: true
+    # To enable alpha static IMEX, set IMEX_DAEMON_LIFECYCLE=static in
+    # controller.env, enable ComputeDomainDaemonSet and
+    # ComputeDomainChannelReservations above, and create
+    # ComputeDomainDaemonSet/default separately.
+    # Channel reservations require the Kubernetes DRAConsumableCapacity feature
+    # gate on the API server and scheduler.
+    # Before changing lifecycle or disabling channel reservations, drain the
+    # affected workloads and remove their ComputeDomains and shared-channel claims.
+    # When leaving static mode or uninstalling, delete ComputeDomainDaemonSet/default
+    # and wait for it to disappear while the DRA controller is still running.
     # controller overrides env/resources for the compute-domain controller Deployment.
     # Scheduling is opinionated and not configurable here. All fields are optional:
     controller: {}
