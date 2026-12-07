@@ -19,6 +19,9 @@ package state
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -139,7 +142,57 @@ func (s *stateDRADriver) Sync(ctx context.Context, customResource any, infoCatal
 		return SyncStateNotReady, fmt.Errorf("no objects rendered for the DRA driver state")
 	}
 
-	return s.syncObjects(ctx, cr, objs)
+	status, err := s.syncObjects(ctx, cr, objs)
+	if err != nil || status != SyncStateNotReady {
+		return status, err
+	}
+	return status, s.draOperandFailure(ctx, cr.Spec.DRADriver.IsComputeDomainsEnabled())
+}
+
+// Read the driver's termination message so GPUCluster status explains a failed
+// startup even while Kubernetes is backing off the next restart.
+func (s *stateDRADriver) draOperandFailure(ctx context.Context, computeDomainsEnabled bool) error {
+	var pods corev1.PodList
+	if err := s.client.List(ctx, &pods, client.InNamespace(s.namespace),
+		client.MatchingLabels{"app.kubernetes.io/name": "nvidia-dra-driver"}); err != nil {
+		return fmt.Errorf("get DRA driver pod status: %w", err)
+	}
+	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	for _, pod := range pods.Items {
+		if !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		for _, status := range pod.Status.ContainerStatuses {
+			switch status.Name {
+			case "compute-domain", "compute-domains":
+				if !computeDomainsEnabled {
+					continue
+				}
+			case "gpus":
+			default:
+				continue
+			}
+			terminated := status.State.Terminated
+			if waiting := status.State.Waiting; waiting != nil && waiting.Reason == "CrashLoopBackOff" {
+				terminated = status.LastTerminationState.Terminated
+			}
+			if terminated == nil || terminated.ExitCode == 0 {
+				continue
+			}
+			message := strings.TrimSpace(terminated.Message)
+			if lastLine := strings.LastIndexByte(message, '\n'); lastLine >= 0 {
+				message = strings.TrimSpace(message[lastLine+1:])
+			}
+			if message == "" {
+				message = terminated.Reason
+			}
+			return fmt.Errorf("DRA driver container %s in pod %s exited with code %d: %s",
+				status.Name, pod.Name, terminated.ExitCode, message)
+		}
+	}
+	return nil
 }
 
 func (s *stateDRADriver) GetWatchSources(mgr ctrlManager) map[string]SyncingSource {
@@ -189,6 +242,19 @@ func (s *stateDRADriver) getManifestObjects(ctx context.Context, cr *nvidiav1alp
 		ComputeDomainsHealthcheckPort: computeDomainsHealthcheckPort,
 	}
 
+	// The operator needs these two gates to render MPS RBAC and VFIO mounts.
+	// The driver validates feature gate dependencies and its own startup settings.
+	gpuEnv := cr.Spec.DRADriver.GPUs.KubeletPlugin.Env
+	gpuGates, err := resolveGPUFeatureGates(gpuEnv, cr.Spec.DRADriver.FeatureGates)
+	if err != nil {
+		return nil, fmt.Errorf("GPU kubelet plugin: %w", err)
+	}
+	allAlpha := gpuGates["AllAlpha"]
+	mps, mpsSet := gpuGates["MPSSupport"]
+	passthrough, passthroughSet := gpuGates["PassthroughSupport"]
+	renderData.MPSSupport = mps || (!mpsSet && allAlpha)
+	renderData.PassthroughSupport = passthrough || (!passthroughSet && allAlpha)
+
 	return s.renderObjects(ctx, renderData)
 }
 
@@ -196,6 +262,10 @@ func (s *stateDRADriver) getManifestObjects(ctx context.Context, cr *nvidiav1alp
 // image (from the CR, falling back to DRA_DRIVER_IMAGE) and the init-container image
 // (the gpu-operator image carrying nvidia-validator, from VALIDATOR_IMAGE).
 func getDRADriverSpec(spec *nvidiav1alpha1.DRADriverSpec) (*draDriverSpec, error) {
+	lifecycle, err := resolveIMEXDaemonLifecycle(spec)
+	if err != nil {
+		return nil, err
+	}
 	imagePath, err := image.ImagePath(spec.Repository, spec.Image, spec.Version, draDriverImageEnvName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct DRA driver image path: %w", err)
@@ -218,7 +288,124 @@ func getDRADriverSpec(spec *nvidiav1alpha1.DRADriverSpec) (*draDriverSpec, error
 		ImagePath:              imagePath,
 		InitImagePath:          initImagePath,
 		InitContainerResources: maxResourceRequirements(resourceRequirements...),
+		IMEXDaemonLifecycle:    lifecycle,
 	}, nil
+}
+
+// resolveIMEXDaemonLifecycle resolves one lifecycle for both operands and their
+// shared resources.
+func resolveIMEXDaemonLifecycle(spec *nvidiav1alpha1.DRADriverSpec) (string, error) {
+	if !spec.IsComputeDomainsEnabled() {
+		return "", nil
+	}
+	domains := spec.ComputeDomains
+	lifecycle, err := resolveComputeDomainLifecycleEnv(domains.Controller.Env, domains.KubeletPlugin.Env)
+	if err != nil {
+		return "", err
+	}
+	switch lifecycle {
+	case "":
+		return "perComputeDomain", nil
+	case "perComputeDomain", "static", "hostManaged":
+		return lifecycle, nil
+	default:
+		return "", fmt.Errorf("unknown IMEX daemonLifecycle %q", lifecycle)
+	}
+}
+
+// resolveGPUFeatureGates treats an operand's FEATURE_GATES override
+// as a complete replacement for the generated gate list.
+func resolveGPUFeatureGates(env []nvidiav1.EnvVar, defaults map[string]bool) (map[string]bool, error) {
+	value, set := lastEnvValue(env, "FEATURE_GATES")
+	if !set {
+		return defaults, nil
+	}
+	if strings.Contains(value, "$(") {
+		return nil, fmt.Errorf("FEATURE_GATES must be a literal value because it controls GPU kubelet-plugin RBAC and mounts")
+	}
+	gates := map[string]bool{}
+	for entry := range strings.SplitSeq(value, ",") {
+		if entry == "" {
+			continue
+		}
+		gate, raw, found := strings.Cut(entry, "=")
+		enabled, err := strconv.ParseBool(strings.TrimSpace(raw))
+		gate = strings.TrimSpace(gate)
+		if !found || gate == "" || err != nil {
+			return nil, fmt.Errorf("invalid FEATURE_GATES entry %q; expected name=true or name=false", entry)
+		}
+		gates[gate] = enabled
+	}
+	return gates, nil
+}
+
+// resolveComputeDomainLifecycleEnv finds a shared override. Both operands must
+// agree on the lifecycle because it also controls shared resources.
+func resolveComputeDomainLifecycleEnv(controllerEnv, pluginEnv []nvidiav1.EnvVar) (string, error) {
+	for _, operand := range []struct {
+		name string
+		env  []nvidiav1.EnvVar
+	}{
+		{"controller", controllerEnv},
+		{"kubelet plugin", pluginEnv},
+	} {
+		for _, key := range []string{"IMEX_DAEMON_LIFECYCLE", "IMEX_MODE", "IMEX_ISOLATION"} {
+			value, _ := lastEnvValue(operand.env, key)
+			if strings.Contains(value, "$(") {
+				return "", fmt.Errorf("%s on the ComputeDomain %s must be a literal value", key, operand.name)
+			}
+		}
+		// Legacy channel isolation would silently fall back to the shared channel.
+		if isolation, _ := lastEnvValue(operand.env, "IMEX_ISOLATION"); isolation != "" && isolation != "domain" {
+			return "", fmt.Errorf("unsupported IMEX_ISOLATION %q on the ComputeDomain %s. Remove it and use ComputeDomainChannelReservations and ComputeDomain spec.channels for channel isolation", isolation, operand.name)
+		}
+	}
+
+	controller, _ := lastEnvValue(controllerEnv, "IMEX_DAEMON_LIFECYCLE")
+	plugin, _ := lastEnvValue(pluginEnv, "IMEX_DAEMON_LIFECYCLE")
+	if controller != "" && plugin != "" && controller != plugin {
+		return "", fmt.Errorf("conflicting IMEX_DAEMON_LIFECYCLE overrides on the ComputeDomain controller and kubelet plugin; set IMEX_DAEMON_LIFECYCLE to the same value on both operands")
+	}
+	if controller != "" {
+		return controller, nil
+	}
+	if plugin != "" {
+		return plugin, nil
+	}
+
+	// Preserve host-managed installations that used operand env with DRA v0.5.1.
+	controllerMode, _ := lastEnvValue(controllerEnv, "IMEX_MODE")
+	pluginMode, _ := lastEnvValue(pluginEnv, "IMEX_MODE")
+	for _, operand := range []struct {
+		name string
+		mode string
+	}{
+		{"controller", controllerMode},
+		{"kubelet plugin", pluginMode},
+	} {
+		switch operand.mode {
+		case "", "driverManaged", "hostManaged":
+		default:
+			return "", fmt.Errorf("invalid IMEX_MODE %q on the ComputeDomain %s; expected driverManaged or hostManaged", operand.mode, operand.name)
+		}
+	}
+	if controllerMode != "hostManaged" && pluginMode != "hostManaged" {
+		return "", nil
+	}
+	if controllerMode != "" && pluginMode != "" && controllerMode != pluginMode {
+		return "", fmt.Errorf("conflicting IMEX_MODE overrides on the ComputeDomain controller and kubelet plugin; set IMEX_DAEMON_LIFECYCLE to the same value on both operands")
+	}
+	return "hostManaged", nil
+}
+
+// lastEnvValue returns the last matching entry, following Kubernetes precedence.
+func lastEnvValue(env []nvidiav1.EnvVar, key string) (string, bool) {
+	for _, entry := range slices.Backward(env) {
+		if entry.Name == key {
+			return entry.Value, true
+		}
+	}
+	return "", false
 }
 
 func maxResourceRequirements(requirements ...*nvidiav1.ResourceRequirements) *nvidiav1.ResourceRequirements {
