@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -340,46 +341,42 @@ func (r *UpgradeReconciler) reconcileNVIDIADriverUpgrades(ctx context.Context, r
 	return ctrl.Result{RequeueAfter: plannedRequeueInterval}, nil
 }
 
-// applyDriverUpgradeState defers new upgrades until their allocator can place a validator.
-// In-flight nodes must keep advancing through validation and uncordon.
+// applyDriverUpgradeState starts eligible upgrades within the full pool's availability limits.
 func (r *UpgradeReconciler) applyDriverUpgradeState(
 	ctx context.Context, state *upgrade.ClusterUpgradeState, policy *upgrade_v1alpha1.DriverUpgradePolicySpec,
 	maxUnavailable int, canStartUpgrade func(*corev1.Node) bool,
 ) error {
-	eligible := upgrade.NewClusterUpgradeState()
-	deferred := false
-	logger := log.FromContext(ctx)
-	for phase, nodes := range state.NodeStates {
-		beforeUpgrade := phase == upgrade.UpgradeStateUnknown || phase == upgrade.UpgradeStateDone || phase == upgrade.UpgradeStateUpgradeRequired
-		if !beforeUpgrade {
-			eligible.NodeStates[phase] = nodes
-			continue
-		}
-		for _, nodeState := range nodes {
-			if !canStartUpgrade(nodeState.Node) {
-				deferred = true
-				logger.V(consts.LogLevelDebug).Info("Deferring driver upgrade until allocator is eligible", "node", nodeState.Node.Name)
-				continue
-			}
-			eligible.NodeStates[phase] = append(eligible.NodeStates[phase], nodeState)
+	// Both upgrade modes take new work from this queue. Leaving a node out
+	// for one reconcile preserves its manual request and lets in-flight work finish.
+	queued := state.NodeStates[upgrade.UpgradeStateUpgradeRequired]
+	var eligible []*upgrade.NodeUpgradeState
+	for _, nodeState := range queued {
+		if canStartUpgrade(nodeState.Node) {
+			eligible = append(eligible, nodeState)
+		} else {
+			log.FromContext(ctx).V(consts.LogLevelDebug).Info("Deferring driver upgrade until allocator is eligible", "node", nodeState.Node.Name)
 		}
 	}
-	if !deferred {
+	if len(eligible) == len(queued) {
 		return r.StateManager.ApplyState(ctx, state, policy)
 	}
 
-	// ApplyState recomputes its limits from the nodes it receives. Preserve the
-	// full pool's percentage denominator and the slots used by unavailable nodes.
+	// ApplyState recalculates capacity from the nodes it sees. Carry over the
+	// full pool's limits because deferred nodes can already be unavailable.
 	slots := r.StateManager.GetUpgradesAvailable(state, policy.MaxParallelUpgrades, maxUnavailable)
 	policy = policy.DeepCopy()
 	if slots > 0 {
 		policy.MaxParallelUpgrades = r.StateManager.GetUpgradesInProgress(state) + slots
 	} else {
-		// Zero parallelism means unlimited in the upgrade API.
+		// Zero parallel upgrades means unlimited. A zero availability limit blocks new cordons.
 		maxUnavailable = 0
 	}
 	policy.MaxUnavailable = new(intstr.FromInt(maxUnavailable))
-	return r.StateManager.ApplyState(ctx, &eligible, policy)
+
+	filtered := *state
+	filtered.NodeStates = maps.Clone(state.NodeStates)
+	filtered.NodeStates[upgrade.UpgradeStateUpgradeRequired] = eligible
+	return r.StateManager.ApplyState(ctx, &filtered, policy)
 }
 
 // removeNodeUpgradeStateLabels loops over nodes in the cluster and removes "nvidia.com/gpu-driver-upgrade-state"

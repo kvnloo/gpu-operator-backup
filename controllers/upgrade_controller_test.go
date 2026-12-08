@@ -409,6 +409,8 @@ func TestUpgradeWaitsForEligibleAllocator(t *testing.T) {
 			nvd := &nvidiav1alpha1.NVIDIADriver{ObjectMeta: metav1.ObjectMeta{Name: "driver"}}
 			queued := nodeWithUpgradeState("waiting", nvd.Name)
 			queued.Labels[coexistence.ModeLabel] = coexistence.DRA
+			requestKey := upgrade.GetUpgradeRequestedAnnotationKey()
+			queued.Annotations = map[string]string{requestKey: "true"}
 			ready := nodeWithUpgradeState("eligible", nvd.Name)
 			r, manager := newTestUpgradeReconciler(t, cp, nvd, queued, ready)
 			manager.NodeUpgradeStateProvider = upgrade.NewNodeUpgradeStateProvider(r.Client, manager.Log, nil)
@@ -427,6 +429,7 @@ func TestUpgradeWaitsForEligibleAllocator(t *testing.T) {
 			startUpgrades()
 			stateLabel := upgrade.GetUpgradeStateLabelKey()
 			require.Equal(t, upgrade.UpgradeStateUpgradeRequired, queued.Labels[stateLabel])
+			require.Equal(t, "true", queued.Annotations[requestKey])
 			require.Equal(t, upgrade.UpgradeStateCordonRequired, ready.Labels[stateLabel])
 
 			// On the next build, only the deferred node still needs an upgrade.
@@ -443,6 +446,7 @@ func TestUpgradeWaitsForEligibleAllocator(t *testing.T) {
 			}
 			startUpgrades()
 			require.Equal(t, upgrade.UpgradeStateCordonRequired, queued.Labels[stateLabel])
+			require.NotContains(t, queued.Annotations, requestKey)
 		})
 	}
 }
@@ -453,17 +457,22 @@ func TestDeferredNodesCountTowardUpgradeBudget(t *testing.T) {
 		AutoUpgrade: true, MaxUnavailable: new(intstr.FromString("50%")),
 	}
 	r, manager := newTestUpgradeReconciler(t, cp)
-	// With four managed nodes, the pool can tolerate two unavailable nodes.
-	// Both nodes waiting for the default allocator are already cordoned.
+	// With six managed nodes, 50% allows three to be unavailable. Two cordoned nodes
+	// outside the queue and a deferred NotReady node exhaust that budget.
 	r.DefaultStack = coexistence.DRA
 	for _, phase := range []string{upgrade.UpgradeStateUnknown, upgrade.UpgradeStateDone} {
 		node := selectedNode("")
-		node.Name = "deferred-" + phase
+		node.Name = "cordoned-" + phase
 		node.Spec.Unschedulable = true
 		manager.state.NodeStates[phase] = []*upgrade.NodeUpgradeState{{Node: node}}
 	}
+	deferred := selectedNode("")
+	deferred.Name = "deferred"
+	deferred.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
 	eligible := selectedNode(coexistence.DP)
-	manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{{Node: eligible}}
+	secondEligible := selectedNode(coexistence.DP)
+	secondEligible.Name = "second-eligible"
+	manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{{Node: deferred}, {Node: eligible}, {Node: secondEligible}}
 	validating := selectedNode("")
 	validating.Name = "validating"
 	manager.state.NodeStates[upgrade.UpgradeStateValidationRequired] = []*upgrade.NodeUpgradeState{{Node: validating}}
@@ -471,11 +480,13 @@ func TestDeferredNodesCountTowardUpgradeBudget(t *testing.T) {
 	_, err := r.Reconcile(t.Context(), upgradeSingletonRequest())
 	require.NoError(t, err)
 	state := manager.appliedState
-	require.Empty(t, state.NodeStates[upgrade.UpgradeStateUnknown])
-	require.Empty(t, state.NodeStates[upgrade.UpgradeStateDone])
-	require.Len(t, state.NodeStates[upgrade.UpgradeStateUpgradeRequired], 1)
+	require.Equal(t, manager.state.NodeStates[upgrade.UpgradeStateUnknown], state.NodeStates[upgrade.UpgradeStateUnknown])
+	require.Equal(t, manager.state.NodeStates[upgrade.UpgradeStateDone], state.NodeStates[upgrade.UpgradeStateDone])
+	require.Equal(t, manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired][1:], state.NodeStates[upgrade.UpgradeStateUpgradeRequired])
 	require.Len(t, state.NodeStates[upgrade.UpgradeStateValidationRequired], 1)
 	require.Same(t, validating, state.NodeStates[upgrade.UpgradeStateValidationRequired][0].Node)
 	policy := manager.appliedPolicies[0]
-	require.Zero(t, manager.GetUpgradesAvailable(state, policy.MaxParallelUpgrades, policy.MaxUnavailable.IntValue()))
+	limit, err := intstr.GetScaledValueFromIntOrPercent(policy.MaxUnavailable, manager.GetTotalManagedNodes(state), true)
+	require.NoError(t, err)
+	require.Zero(t, manager.GetUpgradesAvailable(state, policy.MaxParallelUpgrades, limit))
 }
