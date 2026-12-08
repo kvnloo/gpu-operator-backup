@@ -398,82 +398,94 @@ func TestUpgradeReconcileClusterPolicyFiltersNVIDIADriverDaemonSets(t *testing.T
 	assert.True(t, filter(nonController))
 }
 
-func TestUpgradeWaitsForEligibleAllocator(t *testing.T) {
+func TestClusterPolicyDriverUpgradeUsesFullQueue(t *testing.T) {
+	cp := &gpuv1.ClusterPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy"}}
+	cp.Spec.Driver.UpgradePolicy = &upgrade_v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true}
+	r, manager := newTestUpgradeReconciler(t, cp)
+	// A legacy driver upgrade can start before allocator placement is initialized.
+	node := nodeWithUpgradeState("queued", "")
+	manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{{Node: node}}
+
+	_, err := r.Reconcile(t.Context(), upgradeSingletonRequest())
+	require.NoError(t, err)
+	require.Same(t, &manager.state, manager.appliedState)
+	require.Len(t, manager.appliedState.NodeStates[upgrade.UpgradeStateUpgradeRequired], 1)
+}
+
+func TestNVIDIADriverUpgradeWaitsForEligibleAllocator(t *testing.T) {
 	upgrade.SetDriverName("gpu")
-	for name, nvdManaged := range map[string]bool{"ClusterPolicy driver": false, "NVIDIADriver": true} {
-		t.Run(name, func(t *testing.T) {
-			cp := testSourceCP()
-			cp.Spec.Driver.Enabled = new(true)
-			cp.Spec.Driver.UseNvidiaDriverCRD = &nvdManaged
-			cp.Spec.Driver.UpgradePolicy = &upgrade_v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true, MaxParallelUpgrades: 1}
-			nvd := &nvidiav1alpha1.NVIDIADriver{ObjectMeta: metav1.ObjectMeta{Name: "driver"}}
-			queued := nodeWithUpgradeState("waiting", nvd.Name)
-			queued.Labels[coexistence.ModeLabel] = coexistence.DRA
-			requestKey := upgrade.GetUpgradeRequestedAnnotationKey()
-			queued.Annotations = map[string]string{requestKey: "true"}
-			ready := nodeWithUpgradeState("eligible", nvd.Name)
-			r, manager := newTestUpgradeReconciler(t, cp, nvd, queued, ready)
-			manager.NodeUpgradeStateProvider = upgrade.NewNodeUpgradeStateProvider(r.Client, manager.Log, nil)
-			inplace := &upgrade.InplaceNodeStateManagerImpl{CommonUpgradeManagerImpl: &manager.CommonUpgradeManagerImpl}
-			waiting := &upgrade.NodeUpgradeState{Node: queued}
-			eligible := &upgrade.NodeUpgradeState{Node: ready}
-			manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{waiting, eligible}
+	cp := testSourceCP()
+	cp.Spec.Driver.Enabled = new(true)
+	cp.Spec.Driver.UseNvidiaDriverCRD = new(true)
+	nvd := &nvidiav1alpha1.NVIDIADriver{ObjectMeta: metav1.ObjectMeta{Name: "driver"}}
+	queued := nodeWithUpgradeState("waiting", nvd.Name)
+	queued.Labels[coexistence.ModeLabel] = coexistence.DRA
+	requestKey := upgrade.GetUpgradeRequestedAnnotationKey()
+	queued.Annotations = map[string]string{requestKey: "true"}
+	ready := nodeWithUpgradeState("eligible", nvd.Name)
+	r, manager := newTestUpgradeReconciler(t, cp, nvd, queued, ready)
+	manager.NodeUpgradeStateProvider = upgrade.NewNodeUpgradeStateProvider(r.Client, manager.Log, nil)
+	inplace := &upgrade.InplaceNodeStateManagerImpl{CommonUpgradeManagerImpl: &manager.CommonUpgradeManagerImpl}
+	waiting := &upgrade.NodeUpgradeState{Node: queued}
+	eligible := &upgrade.NodeUpgradeState{Node: ready}
+	manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{waiting, eligible}
 
-			startUpgrades := func() {
-				t.Helper()
-				_, err := r.Reconcile(t.Context(), upgradeSingletonRequest())
-				require.NoError(t, err)
-				policy := manager.appliedPolicies[len(manager.appliedPolicies)-1]
-				require.NoError(t, inplace.ProcessUpgradeRequiredNodes(t.Context(), manager.appliedState, policy))
-			}
-			startUpgrades()
-			stateLabel := upgrade.GetUpgradeStateLabelKey()
-			require.Equal(t, upgrade.UpgradeStateUpgradeRequired, queued.Labels[stateLabel])
-			require.Equal(t, "true", queued.Annotations[requestKey])
-			require.Equal(t, upgrade.UpgradeStateCordonRequired, ready.Labels[stateLabel])
-
-			// On the next build, only the deferred node still needs an upgrade.
-			manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{waiting}
-			if nvdManaged {
-				// A DRA-only install can use the same independent driver after removing ClusterPolicy.
-				deleteSource(t, r.Client, cp)
-				cp.Finalizers = nil
-				require.NoError(t, r.Update(t.Context(), cp))
-				require.NoError(t, r.Create(t.Context(), testSourceGC()))
-			} else {
-				// A legacy ClusterPolicy driver can resume once the node requests its available stack.
-				queued.Labels[coexistence.ModeLabel] = coexistence.DP
-			}
-			startUpgrades()
-			require.Equal(t, upgrade.UpgradeStateCordonRequired, queued.Labels[stateLabel])
-			require.NotContains(t, queued.Annotations, requestKey)
-		})
+	startUpgrades := func() {
+		t.Helper()
+		_, err := r.Reconcile(t.Context(), upgradeSingletonRequest())
+		require.NoError(t, err)
+		policy := manager.appliedPolicies[len(manager.appliedPolicies)-1]
+		require.NoError(t, inplace.ProcessUpgradeRequiredNodes(t.Context(), manager.appliedState, policy))
 	}
+	startUpgrades()
+	stateLabel := upgrade.GetUpgradeStateLabelKey()
+	require.Equal(t, upgrade.UpgradeStateUpgradeRequired, queued.Labels[stateLabel])
+	require.Equal(t, "true", queued.Annotations[requestKey])
+	require.Equal(t, upgrade.UpgradeStateCordonRequired, ready.Labels[stateLabel])
+
+	// On the next build, only the deferred node still needs an upgrade.
+	manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{waiting}
+	// A DRA-only install can use the same independent driver after removing ClusterPolicy.
+	deleteSource(t, r.Client, cp)
+	cp.Finalizers = nil
+	require.NoError(t, r.Update(t.Context(), cp))
+	require.NoError(t, r.Create(t.Context(), testSourceGC()))
+	startUpgrades()
+	require.Equal(t, upgrade.UpgradeStateCordonRequired, queued.Labels[stateLabel])
+	require.NotContains(t, queued.Annotations, requestKey)
 }
 
 func TestDeferredNodesCountTowardUpgradeBudget(t *testing.T) {
 	cp := testSourceCP()
-	cp.Spec.Driver.UpgradePolicy = &upgrade_v1alpha1.DriverUpgradePolicySpec{
+	cp.Spec.Driver.Enabled = new(true)
+	cp.Spec.Driver.UseNvidiaDriverCRD = new(true)
+	nvd := &nvidiav1alpha1.NVIDIADriver{ObjectMeta: metav1.ObjectMeta{Name: "driver"}}
+	nvd.Spec.UpgradePolicy = &nvidiav1alpha1.DriverUpgradePolicySpec{
 		AutoUpgrade: true, MaxUnavailable: new(intstr.FromString("50%")),
 	}
-	r, manager := newTestUpgradeReconciler(t, cp)
+	r, manager := newTestUpgradeReconciler(t, cp, nvd)
 	// With six managed nodes, 50% allows three to be unavailable. Two cordoned nodes
 	// outside the queue and a deferred NotReady node exhaust that budget.
 	r.DefaultStack = coexistence.DRA
+	driverNode := func(record string) *corev1.Node {
+		node := selectedNode(record)
+		node.Labels[gpuconsts.NVIDIADriverOwnerLabel] = nvd.Name
+		return node
+	}
 	for _, phase := range []string{upgrade.UpgradeStateUnknown, upgrade.UpgradeStateDone} {
-		node := selectedNode("")
+		node := driverNode("")
 		node.Name = "cordoned-" + phase
 		node.Spec.Unschedulable = true
 		manager.state.NodeStates[phase] = []*upgrade.NodeUpgradeState{{Node: node}}
 	}
-	deferred := selectedNode("")
+	deferred := driverNode("")
 	deferred.Name = "deferred"
 	deferred.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
-	eligible := selectedNode(coexistence.DP)
-	secondEligible := selectedNode(coexistence.DP)
+	eligible := driverNode(coexistence.DP)
+	secondEligible := driverNode(coexistence.DP)
 	secondEligible.Name = "second-eligible"
 	manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{{Node: deferred}, {Node: eligible}, {Node: secondEligible}}
-	validating := selectedNode("")
+	validating := driverNode("")
 	validating.Name = "validating"
 	manager.state.NodeStates[upgrade.UpgradeStateValidationRequired] = []*upgrade.NodeUpgradeState{{Node: validating}}
 

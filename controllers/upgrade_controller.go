@@ -102,23 +102,10 @@ func (r *UpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return reconcile.Result{}, err
 	}
 
-	// A driver can stay on a node whose requested allocator is unavailable.
-	// Starting an upgrade there would leave it cordoned waiting for a validator.
-	dpEligible, draEligible := allocationEligibility(clusterPolicy, gpuCluster)
-	cpPresent := clusterPolicy != nil && clusterPolicy.DeletionTimestamp.IsZero()
-	gcPresent := gpuCluster != nil && gpuCluster.DeletionTimestamp.IsZero()
-	canStartUpgrade := func(node *corev1.Node) bool {
-		if hasOperandsDisabled(node.Labels) || nodeReservedForTeardown(node, clusterPolicy, gpuCluster) {
-			return false
-		}
-		stack, err := desiredStackForNode(node, cpPresent, gcPresent, r.DefaultStack)
-		return err == nil && ((stack == coexistence.DP && dpEligible) || (stack == coexistence.DRA && draEligible))
-	}
-
 	if clusterPolicy == nil || clusterPolicy.Spec.Driver.UseNvidiaDriverCRDType() {
 		// Upgrades are reconciled per NVIDIADriver instance; with no NVIDIADriver
 		// CRs, this cleans up stale upgrade-state labels and no-ops.
-		return r.reconcileNVIDIADriverUpgrades(ctx, reqLogger, canStartUpgrade)
+		return r.reconcileNVIDIADriverUpgrades(ctx, reqLogger, clusterPolicy, gpuCluster)
 	}
 
 	if clusterPolicy.Spec.SandboxWorkloads.IsEnabled() {
@@ -128,14 +115,12 @@ func (r *UpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, r.removeNodeUpgradeStateLabels(ctx)
 	}
 
-	return r.reconcileClusterPolicyDriverUpgrades(ctx, reqLogger, clusterPolicy, canStartUpgrade)
+	return r.reconcileClusterPolicyDriverUpgrades(ctx, reqLogger, clusterPolicy)
 }
 
 // reconcileClusterPolicyDriverUpgrades handles driver upgrade reconciliation when the
 // ClusterPolicy CR is used for driver management.
-func (r *UpgradeReconciler) reconcileClusterPolicyDriverUpgrades(
-	ctx context.Context, reqLogger logr.Logger, clusterPolicy *gpuv1.ClusterPolicy, canStartUpgrade func(*corev1.Node) bool,
-) (ctrl.Result, error) {
+func (r *UpgradeReconciler) reconcileClusterPolicyDriverUpgrades(ctx context.Context, reqLogger logr.Logger, clusterPolicy *gpuv1.ClusterPolicy) (ctrl.Result, error) {
 	if clusterPolicy.Spec.Driver.UpgradePolicy == nil ||
 		!clusterPolicy.Spec.Driver.UpgradePolicy.AutoUpgrade {
 		reqLogger.V(consts.LogLevelInfo).Info("Advanced driver upgrade policy is disabled, cleaning up upgrade state and skipping reconciliation")
@@ -195,7 +180,7 @@ func (r *UpgradeReconciler) reconcileClusterPolicyDriverUpgrades(
 	r.OperatorMetrics.upgradesFailed.Set(float64(r.StateManager.GetUpgradesFailed(state)))
 	r.OperatorMetrics.upgradesPending.Set(float64(r.StateManager.GetUpgradesPending(state)))
 
-	err = r.applyDriverUpgradeState(ctx, state, clusterPolicy.Spec.Driver.UpgradePolicy, maxUnavailable, canStartUpgrade)
+	err = r.StateManager.ApplyState(ctx, state, clusterPolicy.Spec.Driver.UpgradePolicy)
 	if err != nil {
 		reqLogger.Error(err, "Failed to apply cluster upgrade state")
 		return ctrl.Result{}, err
@@ -220,7 +205,9 @@ func isOwnedByNVIDIADriver(ds *appsv1.DaemonSet) bool {
 
 // reconcileNVIDIADriverUpgrades handles driver upgrade reconciliation when the NVIDIADriver CRD
 // is used for driver management. Each NVIDIADriver instance may have its own upgrade policy.
-func (r *UpgradeReconciler) reconcileNVIDIADriverUpgrades(ctx context.Context, reqLogger logr.Logger, canStartUpgrade func(*corev1.Node) bool) (ctrl.Result, error) {
+func (r *UpgradeReconciler) reconcileNVIDIADriverUpgrades(
+	ctx context.Context, reqLogger logr.Logger, clusterPolicy *gpuv1.ClusterPolicy, gpuCluster *nvidiav1alpha1.GPUCluster,
+) (ctrl.Result, error) {
 	var (
 		upgradesInProgress, upgradesDone, upgradesAvailable, upgradesFailed, upgradesPending int
 	)
@@ -320,7 +307,7 @@ func (r *UpgradeReconciler) reconcileNVIDIADriverUpgrades(ctx context.Context, r
 		}
 
 		reqLogger.Info("Applying upgrade policy for NVIDIADriver", "name", nvd.Name)
-		if err := r.applyDriverUpgradeState(ctx, state, upgradePolicy, maxUnavailable, canStartUpgrade); err != nil {
+		if err := r.applyDriverUpgradeState(ctx, state, upgradePolicy, maxUnavailable, clusterPolicy, gpuCluster); err != nil {
 			reqLogger.Error(err, "Failed to apply cluster upgrade state for NVIDIADriver", "name", nvd.Name)
 			return ctrl.Result{}, err
 		}
@@ -341,17 +328,33 @@ func (r *UpgradeReconciler) reconcileNVIDIADriverUpgrades(ctx context.Context, r
 	return ctrl.Result{RequeueAfter: plannedRequeueInterval}, nil
 }
 
+// An NVIDIADriver can outlive the allocator on a node. Starting an upgrade
+// before that allocator can place a validator could leave the node cordoned.
+func (r *UpgradeReconciler) canStartUpgrade(node *corev1.Node, cp *gpuv1.ClusterPolicy, gc *nvidiav1alpha1.GPUCluster) bool {
+	if hasOperandsDisabled(node.Labels) || nodeReservedForTeardown(node, cp, gc) {
+		return false
+	}
+	cpPresent := cp != nil && cp.DeletionTimestamp.IsZero()
+	gcPresent := gc != nil && gc.DeletionTimestamp.IsZero()
+	stack, err := desiredStackForNode(node, cpPresent, gcPresent, r.DefaultStack)
+	if err != nil {
+		return false
+	}
+	dpEligible, draEligible := allocationEligibility(cp, gc)
+	return (stack == coexistence.DP && dpEligible) || (stack == coexistence.DRA && draEligible)
+}
+
 // applyDriverUpgradeState starts eligible upgrades within the full pool's availability limits.
 func (r *UpgradeReconciler) applyDriverUpgradeState(
 	ctx context.Context, state *upgrade.ClusterUpgradeState, policy *upgrade_v1alpha1.DriverUpgradePolicySpec,
-	maxUnavailable int, canStartUpgrade func(*corev1.Node) bool,
+	maxUnavailable int, clusterPolicy *gpuv1.ClusterPolicy, gpuCluster *nvidiav1alpha1.GPUCluster,
 ) error {
 	// Both upgrade modes take new work from this queue. Leaving a node out
 	// for one reconcile preserves its manual request and lets in-flight work finish.
 	queued := state.NodeStates[upgrade.UpgradeStateUpgradeRequired]
 	var eligible []*upgrade.NodeUpgradeState
 	for _, nodeState := range queued {
-		if canStartUpgrade(nodeState.Node) {
+		if r.canStartUpgrade(nodeState.Node, clusterPolicy, gpuCluster) {
 			eligible = append(eligible, nodeState)
 		} else {
 			log.FromContext(ctx).V(consts.LogLevelDebug).Info("Deferring driver upgrade until allocator is eligible", "node", nodeState.Node.Name)
