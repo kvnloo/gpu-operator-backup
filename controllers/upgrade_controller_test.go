@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -38,6 +39,7 @@ import (
 
 	gpuv1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1"
 	nvidiav1alpha1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
+	"github.com/NVIDIA/gpu-operator/internal/coexistence"
 	gpuconsts "github.com/NVIDIA/gpu-operator/internal/consts"
 )
 
@@ -123,6 +125,7 @@ func TestUpgradeNodeLabelsChanged(t *testing.T) {
 
 // fakeUpgradeStateManager records BuildState/ApplyState calls and serves a canned state.
 type fakeUpgradeStateManager struct {
+	upgrade.CommonUpgradeManagerImpl
 	state           upgrade.ClusterUpgradeState
 	buildCalls      int
 	buildNamespace  string
@@ -132,19 +135,6 @@ type fakeUpgradeStateManager struct {
 	appliedState    *upgrade.ClusterUpgradeState
 	appliedPolicies []*upgrade_v1alpha1.DriverUpgradePolicySpec
 }
-
-func (f *fakeUpgradeStateManager) GetTotalManagedNodes(*upgrade.ClusterUpgradeState) int { return 0 }
-func (f *fakeUpgradeStateManager) GetUpgradesInProgress(*upgrade.ClusterUpgradeState) int {
-	return 0
-}
-func (f *fakeUpgradeStateManager) GetUpgradesDone(*upgrade.ClusterUpgradeState) int { return 0 }
-func (f *fakeUpgradeStateManager) GetUpgradesAvailable(*upgrade.ClusterUpgradeState, int, int) int {
-	return 0
-}
-func (f *fakeUpgradeStateManager) GetUpgradesFailed(*upgrade.ClusterUpgradeState) int  { return 0 }
-func (f *fakeUpgradeStateManager) GetUpgradesPending(*upgrade.ClusterUpgradeState) int { return 0 }
-func (f *fakeUpgradeStateManager) IsPodDeletionEnabled() bool                          { return false }
-func (f *fakeUpgradeStateManager) IsValidationEnabled() bool                           { return false }
 
 func (f *fakeUpgradeStateManager) WithPodDeletionEnabled(upgrade.PodDeletionFilter) upgrade.ClusterUpgradeStateManager {
 	return f
@@ -406,4 +396,86 @@ func TestUpgradeReconcileClusterPolicyFiltersNVIDIADriverDaemonSets(t *testing.T
 	nonController := ownedDaemonSet(nvidiav1alpha1.SchemeGroupVersion.String(), "NVIDIADriver")
 	nonController.OwnerReferences[0].Controller = nil
 	assert.True(t, filter(nonController))
+}
+
+func TestUpgradeWaitsForEligibleAllocator(t *testing.T) {
+	upgrade.SetDriverName("gpu")
+	for name, nvdManaged := range map[string]bool{"ClusterPolicy driver": false, "NVIDIADriver": true} {
+		t.Run(name, func(t *testing.T) {
+			cp := testSourceCP()
+			cp.Spec.Driver.Enabled = new(true)
+			cp.Spec.Driver.UseNvidiaDriverCRD = &nvdManaged
+			cp.Spec.Driver.UpgradePolicy = &upgrade_v1alpha1.DriverUpgradePolicySpec{AutoUpgrade: true, MaxParallelUpgrades: 1}
+			nvd := &nvidiav1alpha1.NVIDIADriver{ObjectMeta: metav1.ObjectMeta{Name: "driver"}}
+			queued := nodeWithUpgradeState("waiting", nvd.Name)
+			queued.Labels[coexistence.ModeLabel] = coexistence.DRA
+			ready := nodeWithUpgradeState("eligible", nvd.Name)
+			r, manager := newTestUpgradeReconciler(t, cp, nvd, queued, ready)
+			manager.NodeUpgradeStateProvider = upgrade.NewNodeUpgradeStateProvider(r.Client, manager.Log, nil)
+			inplace := &upgrade.InplaceNodeStateManagerImpl{CommonUpgradeManagerImpl: &manager.CommonUpgradeManagerImpl}
+			waiting := &upgrade.NodeUpgradeState{Node: queued}
+			eligible := &upgrade.NodeUpgradeState{Node: ready}
+			manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{waiting, eligible}
+
+			startUpgrades := func() {
+				t.Helper()
+				_, err := r.Reconcile(t.Context(), upgradeSingletonRequest())
+				require.NoError(t, err)
+				policy := manager.appliedPolicies[len(manager.appliedPolicies)-1]
+				require.NoError(t, inplace.ProcessUpgradeRequiredNodes(t.Context(), manager.appliedState, policy))
+			}
+			startUpgrades()
+			stateLabel := upgrade.GetUpgradeStateLabelKey()
+			require.Equal(t, upgrade.UpgradeStateUpgradeRequired, queued.Labels[stateLabel])
+			require.Equal(t, upgrade.UpgradeStateCordonRequired, ready.Labels[stateLabel])
+
+			// On the next build, only the deferred node still needs an upgrade.
+			manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{waiting}
+			if nvdManaged {
+				// A DRA-only install can use the same independent driver after removing ClusterPolicy.
+				deleteSource(t, r.Client, cp)
+				cp.Finalizers = nil
+				require.NoError(t, r.Update(t.Context(), cp))
+				require.NoError(t, r.Create(t.Context(), testSourceGC()))
+			} else {
+				// A legacy ClusterPolicy driver can resume once the node requests its available stack.
+				queued.Labels[coexistence.ModeLabel] = coexistence.DP
+			}
+			startUpgrades()
+			require.Equal(t, upgrade.UpgradeStateCordonRequired, queued.Labels[stateLabel])
+		})
+	}
+}
+
+func TestDeferredNodesCountTowardUpgradeBudget(t *testing.T) {
+	cp := testSourceCP()
+	cp.Spec.Driver.UpgradePolicy = &upgrade_v1alpha1.DriverUpgradePolicySpec{
+		AutoUpgrade: true, MaxUnavailable: new(intstr.FromString("50%")),
+	}
+	r, manager := newTestUpgradeReconciler(t, cp)
+	// With four managed nodes, the pool can tolerate two unavailable nodes.
+	// Both nodes waiting for the default allocator are already cordoned.
+	r.DefaultStack = coexistence.DRA
+	for _, phase := range []string{upgrade.UpgradeStateUnknown, upgrade.UpgradeStateDone} {
+		node := selectedNode("")
+		node.Name = "deferred-" + phase
+		node.Spec.Unschedulable = true
+		manager.state.NodeStates[phase] = []*upgrade.NodeUpgradeState{{Node: node}}
+	}
+	eligible := selectedNode(coexistence.DP)
+	manager.state.NodeStates[upgrade.UpgradeStateUpgradeRequired] = []*upgrade.NodeUpgradeState{{Node: eligible}}
+	validating := selectedNode("")
+	validating.Name = "validating"
+	manager.state.NodeStates[upgrade.UpgradeStateValidationRequired] = []*upgrade.NodeUpgradeState{{Node: validating}}
+
+	_, err := r.Reconcile(t.Context(), upgradeSingletonRequest())
+	require.NoError(t, err)
+	state := manager.appliedState
+	require.Empty(t, state.NodeStates[upgrade.UpgradeStateUnknown])
+	require.Empty(t, state.NodeStates[upgrade.UpgradeStateDone])
+	require.Len(t, state.NodeStates[upgrade.UpgradeStateUpgradeRequired], 1)
+	require.Len(t, state.NodeStates[upgrade.UpgradeStateValidationRequired], 1)
+	require.Same(t, validating, state.NodeStates[upgrade.UpgradeStateValidationRequired][0].Node)
+	policy := manager.appliedPolicies[0]
+	require.Zero(t, manager.GetUpgradesAvailable(state, policy.MaxParallelUpgrades, policy.MaxUnavailable.IntValue()))
 }

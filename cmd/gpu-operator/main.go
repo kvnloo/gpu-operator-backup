@@ -207,6 +207,7 @@ func main() {
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		StateManager:      clusterUpgradeStateManager,
+		DefaultStack:      defaultStack,
 		OperatorMetrics:   operatorMetrics,
 		OperatorNamespace: operatorNamespace,
 	}).SetupWithManager(ctx, mgr); err != nil {
