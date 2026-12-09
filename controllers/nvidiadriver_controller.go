@@ -106,6 +106,22 @@ func (r *NVIDIADriverReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return reconcile.Result{}, nil
 	}
 
+	// Node ownership is assigned by the node labeling controller independently of
+	// whether this reconcile succeeds, so compute the count before any validation
+	// can return early. The error paths below persist it through the condition
+	// updater; without this, a misconfigured NVIDIADriver would report 0 nodes
+	// even though nodes are assigned to it.
+	nodeCount, err := r.assignedNodeCount(ctx, instance)
+	if err != nil {
+		logger.Error(err, "failed to get assigned node count")
+		instance.Status.State = nvidiav1alpha1.NotReady
+		if condErr := r.conditionUpdater.SetConditionsError(ctx, instance, conditions.ReconcileFailed, err.Error()); condErr != nil {
+			logger.Error(condErr, "failed to set condition")
+		}
+		return reconcile.Result{}, err
+	}
+	instance.Status.AssignedNodeCount = nodeCount
+
 	// Resolve the active cluster configuration (ClusterPolicy, GPUCluster, or both).
 	clusterPolicy, gpuCluster, err := resolveActiveConfig(ctx, r.Client)
 	if err != nil {
@@ -196,8 +212,13 @@ func (r *NVIDIADriverReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Sync state and update status
 	managerStatus := r.stateManager.SyncState(ctx, instance, infoCatalog)
 
+	// Set the desired state on the CR, as the error paths above do, so that
+	// updateCrStatus persists it and the condition updater that runs next
+	// does not write back the value present when this reconcile started.
+	instance.Status.State = nvidiav1alpha1.State(managerStatus.Status)
+
 	// update CR status
-	if err := r.updateCrStatus(ctx, instance, managerStatus); err != nil {
+	if err := r.updateCrStatus(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -229,17 +250,10 @@ func (r *NVIDIADriverReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return reconcile.Result{}, nil
 }
 
+// updateCrStatus persists the state and assigned node count held in cr.Status.
 func (r *NVIDIADriverReconciler) updateCrStatus(
-	ctx context.Context, cr *nvidiav1alpha1.NVIDIADriver, status state.Results) error {
+	ctx context.Context, cr *nvidiav1alpha1.NVIDIADriver) error {
 	reqLogger := log.FromContext(ctx)
-	desiredState := nvidiav1alpha1.State(status.Status)
-
-	// Keep the reconcile object in sync with the status about to be persisted.
-	// The condition updater is invoked immediately after this function and uses
-	// cr.Status.State when writing an error condition. Without this assignment,
-	// it can overwrite the new state with the value that was present when this
-	// reconcile started.
-	cr.Status.State = desiredState
 
 	// Fetch latest instance and update state to avoid version mismatch
 	instance := &nvidiav1alpha1.NVIDIADriver{}
@@ -249,11 +263,12 @@ func (r *NVIDIADriverReconciler) updateCrStatus(
 		return err
 	}
 
-	// Update global State
-	if instance.Status.State == desiredState {
+	// Update global State and the assigned node count
+	if instance.Status.State == cr.Status.State && instance.Status.AssignedNodeCount == cr.Status.AssignedNodeCount {
 		return nil
 	}
-	instance.Status.State = desiredState
+	instance.Status.State = cr.Status.State
+	instance.Status.AssignedNodeCount = cr.Status.AssignedNodeCount
 
 	// send status update request to k8s API
 	reqLogger.V(consts.LogLevelInfo).Info("Updating CR Status", "Status", instance.Status)
@@ -263,6 +278,22 @@ func (r *NVIDIADriverReconciler) updateCrStatus(
 		return err
 	}
 	return nil
+}
+
+func (r *NVIDIADriverReconciler) assignedNodeCount(ctx context.Context, cr *nvidiav1alpha1.NVIDIADriver) (int32, error) {
+	nodeList := &corev1.NodeList{}
+	if err := r.List(
+		ctx,
+		nodeList,
+		client.MatchingLabels(cr.Spec.NodeSelector),
+		client.MatchingLabels{
+			consts.GPUPresentLabel:        "true",
+			consts.NVIDIADriverOwnerLabel: cr.Name,
+		},
+	); err != nil {
+		return 0, err
+	}
+	return int32(len(nodeList.Items)), nil
 }
 
 // enqueueAllNVIDIADrivers lists all NVIDIADriver instances in the cluster and enqueues a reconcile
@@ -341,6 +372,10 @@ func nvidiaDriverSelectorLabelsChanged(ctx context.Context, reader client.Reader
 	return false, nil
 }
 
+func isRelevantGPUNode(labels map[string]string) bool {
+	return hasGPULabels(labels) || hasCommonGPULabel(labels) || labels[consts.NVIDIADriverOwnerLabel] != ""
+}
+
 // nodeUpdateRequiresReconcile reports whether a Node label change can affect
 // NVIDIADriver ownership, node pools, or node selector conflicts. Changes to
 // other labels are ignored. If the NVIDIADriver lookup fails, the update passes
@@ -349,15 +384,13 @@ func nvidiaDriverSelectorLabelsChanged(ctx context.Context, reader client.Reader
 func (r *NVIDIADriverReconciler) nodeUpdateRequiresReconcile(ctx context.Context, oldNode, newNode *corev1.Node) bool {
 	oldLabels := oldNode.GetLabels()
 	newLabels := newNode.GetLabels()
-	oldHasGPU := hasGPULabels(oldLabels)
-	newHasGPU := hasGPULabels(newLabels)
-	if (!oldHasGPU && !newHasGPU) || maps.Equal(oldLabels, newLabels) {
+	if (!isRelevantGPUNode(oldLabels) && !isRelevantGPUNode(newLabels)) || maps.Equal(oldLabels, newLabels) {
 		return false
 	}
 
 	logger := log.FromContext(ctx).WithValues("name", newNode.GetName())
 	debugLogger := logger.V(consts.LogLevelDebug)
-	if oldHasGPU != newHasGPU {
+	if hasGPULabels(oldLabels) != hasGPULabels(newLabels) {
 		debugLogger.Info("Node GPU labels changed")
 		return true
 	}
@@ -484,15 +517,13 @@ func (r *NVIDIADriverReconciler) SetupWithManager(ctx context.Context, mgr ctrl.
 
 	nodePredicate := predicate.TypedFuncs[*corev1.Node]{
 		CreateFunc: func(e event.TypedCreateEvent[*corev1.Node]) bool {
-			labels := e.Object.GetLabels()
-			return hasGPULabels(labels)
+			return isRelevantGPUNode(e.Object.GetLabels())
 		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*corev1.Node]) bool {
 			return r.nodeUpdateRequiresReconcile(ctx, e.ObjectOld, e.ObjectNew)
 		},
 		DeleteFunc: func(e event.TypedDeleteEvent[*corev1.Node]) bool {
-			labels := e.Object.GetLabels()
-			return hasGPULabels(labels)
+			return isRelevantGPUNode(e.Object.GetLabels())
 		},
 	}
 

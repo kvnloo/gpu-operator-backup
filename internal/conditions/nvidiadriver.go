@@ -105,6 +105,9 @@ func (u *nvDriverUpdater) updateConditions(ctx context.Context, cr *nvidiav1alph
 		if instance.Status.State == "" {
 			instance.Status.State = nvidiav1alpha1.NotReady
 		}
+		// Error paths return before the controller persists status itself, so carry
+		// the observed node count here to keep it current while misconfigured.
+		instance.Status.AssignedNodeCount = cr.Status.AssignedNodeCount
 	default:
 		return fmt.Errorf("unknown status type provided: %s", statusType)
 	}
