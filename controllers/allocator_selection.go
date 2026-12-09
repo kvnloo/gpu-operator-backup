@@ -42,12 +42,14 @@ func annotationChanged(a, b client.Object, key string) bool {
 }
 
 func allocationEligibility(cp *gpuv1.ClusterPolicy, gc *gpu.GPUCluster) (bool, bool) {
-	dp := cp != nil && cp.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(cp, nodeCleanupFinalizer)
-	dra := gc != nil && gc.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(gc, nodeCleanupFinalizer)
+	devicePluginEligible := cp != nil && cp.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(cp, nodeCleanupFinalizer)
+	draSourceEligible := gc != nil && gc.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(gc, nodeCleanupFinalizer)
 	if clusterPolicyCreatedAfterGPUCluster(cp, gc) {
-		return false, dra
+		return false, draSourceEligible
 	}
-	return dp, dra && clusterPolicyCoexistenceBlocker(cp, gc) == ""
+
+	draEligible := draSourceEligible && clusterPolicyCoexistenceBlocker(cp, gc) == ""
+	return devicePluginEligible, draEligible
 }
 
 // desiredStackForNode uses source presence to resolve the node's requested stack.

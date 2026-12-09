@@ -495,6 +495,9 @@ func shouldReconcileClusterPolicyOnNodeDeletion(labels map[string]string) bool {
 	return (hasGPULabels(labels) && hasOSTreeLabel) || labels[consts.NVIDIADriverOwnerLabel] != ""
 }
 
+// watchNodeModeAdmission requeues ClusterPolicies when the node-mode policy or its
+// binding changes so reconciliation can restore the desired configuration.
+// Each watch is registered only if the API server serves that resource kind.
 func (r *ClusterPolicyReconciler) watchNodeModeAdmission(c controller.Controller, mgr ctrl.Manager) error {
 	mapFn := func(ctx context.Context, _ client.Object) []reconcile.Request {
 		return r.enqueueAllClusterPolicies(ctx)
