@@ -271,6 +271,11 @@ func nodePlacementBlocker(node *corev1.Node, stack string, cp *gpuv1.ClusterPoli
 		return ""
 	}
 	if node.Annotations[coexistence.SelectionAnnotation] != stack {
+		// During coexistence, ClusterPolicy completes adoption before GPUCluster starts.
+		// A node queued for a driver upgrade can still be waiting to switch to DRA.
+		// Waiting for that switch here would block GPUCluster from creating the
+		// validator that another node needs to release its upgrade slot. Adoption
+		// can proceed if neither allocator can schedule operands on the queued node.
 		if stack == coexistence.DRA && cp != nil && canDeferQueuedDRASelection(node) {
 			return ""
 		}
@@ -282,8 +287,6 @@ func nodePlacementBlocker(node *corev1.Node, stack string, cp *gpuv1.ClusterPoli
 	return ""
 }
 
-// A queued node must not hold up the validator on the node using its upgrade slot.
-// Defer its selection only when neither allocator can place operands on it.
 func canDeferQueuedDRASelection(node *corev1.Node) bool {
 	if !hasCommonGPULabel(node.Labels) || node.Labels[upgrade.GetUpgradeStateLabelKey()] != upgrade.UpgradeStateUpgradeRequired {
 		return false
