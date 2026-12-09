@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/k8s-operator-libs/pkg/upgrade"
 	promcli "github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -348,6 +349,56 @@ func TestGPUClusterWaitsForClusterPolicyWithEqualTimestamp(t *testing.T) {
 	require.NoError(t, c.Status().Update(t.Context(), cp))
 	gccReconcile(t, r, cfg.Name)
 	require.Equal(t, nvidiav1alpha1.Ready, gccState(t, c, cfg.Name))
+}
+
+func TestGPUClusterAdoptionDuringQueuedDriverUpgrade(t *testing.T) {
+	ctx := t.Context()
+	cp, gc := testSourceCP(), testSourceGC()
+	stateKey := upgrade.GetUpgradeStateLabelKey()
+	validating := selectedNode(coexistence.DP)
+	validating.Name = "validating"
+	validating.Labels[coexistence.ModeLabel] = coexistence.DRA
+	validating.Labels[devicePluginDeployLabelKey] = "true"
+	validating.Labels[stateKey] = upgrade.UpgradeStateValidationRequired
+	queued := validating.DeepCopy()
+	queued.Name = "queued"
+	queued.Labels[stateKey] = upgrade.UpgradeStateUpgradeRequired
+	r, c := newGPUClusterReconciler(t, cp, gc, validating, queued)
+	labeler := &nodeLabelingController{client: c, clusterPolicy: cp, gpuCluster: gc}
+
+	// With one upgrade slot, only the validating node can switch stacks.
+	_, err := labeler.labelGPUNodes(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(validating), validating))
+	require.Equal(t, coexistence.DRA, validating.Annotations[coexistence.SelectionAnnotation])
+	require.Equal(t, "true", validating.Labels[draValidatorDeployLabelKey])
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(queued), queued))
+	require.Equal(t, coexistence.DP, queued.Annotations[coexistence.SelectionAnnotation])
+	require.False(t, hasDeployLabelAllowingPlacement(queued, coexistence.DRA))
+
+	// A stale deploy label would let the validator land on the queued node too.
+	queued.Labels[draValidatorDeployLabelKey] = "true"
+	require.NoError(t, c.Update(ctx, queued))
+	gccReconcile(t, r, gc.Name)
+	manager := r.stateManager.(*fakeStateManager)
+	require.Nil(t, manager.lastCatalog)
+
+	delete(queued.Labels, draValidatorDeployLabelKey)
+	require.NoError(t, c.Update(ctx, queued))
+	gccReconcile(t, r, gc.Name)
+	require.NotNil(t, manager.lastCatalog, "GPUCluster must sync operands for the validating node")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(queued), queued))
+	require.Equal(t, coexistence.DP, queued.Annotations[coexistence.SelectionAnnotation])
+	require.Equal(t, upgrade.UpgradeStateUpgradeRequired, queued.Labels[stateKey])
+
+	// Once the queued node reaches validation, it gets its own validator.
+	queued.Labels[stateKey] = upgrade.UpgradeStateValidationRequired
+	require.NoError(t, c.Update(ctx, queued))
+	_, err = labeler.labelGPUNodes(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(queued), queued))
+	require.Equal(t, coexistence.DRA, queued.Annotations[coexistence.SelectionAnnotation])
+	require.Equal(t, "true", queued.Labels[draValidatorDeployLabelKey])
 }
 
 func TestGPUClusterRemainsReadyWithNewerClusterPolicy(t *testing.T) {

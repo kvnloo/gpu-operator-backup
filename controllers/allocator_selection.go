@@ -271,12 +271,24 @@ func nodePlacementBlocker(node *corev1.Node, stack string, cp *gpuv1.ClusterPoli
 		return ""
 	}
 	if node.Annotations[coexistence.SelectionAnnotation] != stack {
+		if stack == coexistence.DRA && cp != nil && canDeferQueuedDRASelection(node) {
+			return ""
+		}
 		return fmt.Sprintf("Node %s is waiting for its %s selection to be recorded", node.Name, stack)
 	}
 	if blocker := placementLabelBlocker(node, stack, cp); blocker != "" {
 		return fmt.Sprintf("Node %s: %s", node.Name, blocker)
 	}
 	return ""
+}
+
+// A queued node must not hold up the validator on the node using its upgrade slot.
+// Defer its selection only when neither allocator can place operands on it.
+func canDeferQueuedDRASelection(node *corev1.Node) bool {
+	if !hasCommonGPULabel(node.Labels) || node.Labels[upgrade.GetUpgradeStateLabelKey()] != upgrade.UpgradeStateUpgradeRequired {
+		return false
+	}
+	return !hasDeployLabelAllowingPlacement(node, coexistence.DRA) && !hasDeployLabelAllowingPlacement(node, coexistence.DP)
 }
 
 func placementLabelBlocker(node *corev1.Node, stack string, cp *gpuv1.ClusterPolicy) string {
