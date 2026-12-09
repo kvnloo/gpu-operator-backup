@@ -25,9 +25,11 @@ import (
 	"github.com/NVIDIA/k8s-operator-libs/pkg/upgrade"
 	"github.com/go-logr/logr"
 
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,6 +38,7 @@ import (
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -241,7 +244,7 @@ func (r *ClusterPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if clusterPolicyCtrl.singleton.Spec.Driver.UseNvidiaDriverCRDType() {
-		upgradeIncomplete, err := r.nvidiaDriverUpgradeIncomplete(ctx)
+		upgradeIncomplete, err := r.nvidiaDriverUpgradeIncomplete(ctx, gpuCluster != nil)
 		if err != nil {
 			clusterPolicyCtrl.operatorMetrics.reconciliationStatus.Set(reconciliationStatusNotReady)
 			clusterPolicyCtrl.operatorMetrics.reconciliationFailed.Inc()
@@ -331,13 +334,16 @@ func clusterPolicyNotReadyMessage(statesNotReady, notReadyReasons []string) stri
 }
 
 // nvidiaDriverUpgradeIncomplete reports whether any NVIDIADriver-owned Node has a pending, active, or failed upgrade.
-func (r *ClusterPolicyReconciler) nvidiaDriverUpgradeIncomplete(ctx context.Context) (bool, error) {
+func (r *ClusterPolicyReconciler) nvidiaDriverUpgradeIncomplete(ctx context.Context, devicePluginOnly bool) (bool, error) {
 	nodes := &corev1.NodeList{}
 	if err := r.List(ctx, nodes, client.HasLabels{consts.NVIDIADriverOwnerLabel}); err != nil {
 		return false, fmt.Errorf("failed to list nodes for NVIDIADriver upgrade state: %w", err)
 	}
 
 	for _, node := range nodes.Items {
+		if devicePluginOnly && node.Annotations[coexistence.SelectionAnnotation] != coexistence.DP {
+			continue
+		}
 		if node.Labels[upgrade.GetUpgradeSkipNodeLabelKey()] == "true" {
 			continue
 		}
@@ -426,6 +432,7 @@ func addWatchNewGPUNode(r *ClusterPolicyReconciler, c controller.Controller, mgr
 			osTreeLabelChanged := oldOSTreeLabel != newOSTreeLabel
 
 			driverOwnerLabelChanged, driverUpgradeStateLabelChanged, driverUpgradeSkipLabelChanged := driverUpgradeLabelsChanged(oldLabels, newLabels)
+			allocatorSelectionChanged := annotationChanged(e.ObjectOld, e.ObjectNew, coexistence.SelectionAnnotation)
 
 			needsUpdate := gpuCommonLabelAdded ||
 				commonOperandsLabelChanged ||
@@ -433,7 +440,8 @@ func addWatchNewGPUNode(r *ClusterPolicyReconciler, c controller.Controller, mgr
 				osTreeLabelChanged ||
 				driverOwnerLabelChanged ||
 				driverUpgradeStateLabelChanged ||
-				driverUpgradeSkipLabelChanged
+				driverUpgradeSkipLabelChanged ||
+				allocatorSelectionChanged
 
 			if needsUpdate {
 				r.Log.Info("Node needs an update",
@@ -445,6 +453,7 @@ func addWatchNewGPUNode(r *ClusterPolicyReconciler, c controller.Controller, mgr
 					"driverOwnerLabelChanged", driverOwnerLabelChanged,
 					"driverUpgradeStateLabelChanged", driverUpgradeStateLabelChanged,
 					"driverUpgradeSkipLabelChanged", driverUpgradeSkipLabelChanged,
+					"allocatorSelectionChanged", allocatorSelectionChanged,
 				)
 			}
 			return needsUpdate
@@ -486,6 +495,31 @@ func shouldReconcileClusterPolicyOnNodeDeletion(labels map[string]string) bool {
 	return (hasGPULabels(labels) && hasOSTreeLabel) || labels[consts.NVIDIADriverOwnerLabel] != ""
 }
 
+func (r *ClusterPolicyReconciler) watchNodeModeAdmission(c controller.Controller, mgr ctrl.Manager) error {
+	mapFn := func(ctx context.Context, _ client.Object) []reconcile.Request {
+		return r.enqueueAllClusterPolicies(ctx)
+	}
+	filter := predicate.NewTypedPredicateFuncs(func(object client.Object) bool {
+		return object.GetName() == coexistence.NodeModePolicyName
+	})
+
+	for _, object := range []client.Object{&admissionv1.ValidatingAdmissionPolicy{}, &admissionv1.ValidatingAdmissionPolicyBinding{}} {
+		gvk, err := apiutil.GVKForObject(object, mgr.GetScheme())
+		if err != nil {
+			return err
+		}
+		if _, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version); meta.IsNoMatchError(err) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := c.Watch(source.Kind(mgr.GetCache(), object, handler.TypedEnqueueRequestsFromMapFunc(mapFn), filter)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ClusterPolicyReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
 	// Create a new controller
@@ -517,6 +551,9 @@ func (r *ClusterPolicyReconciler) SetupWithManager(ctx context.Context, mgr ctrl
 	err = addWatchNewGPUNode(r, c, mgr)
 	if err != nil {
 		return err
+	}
+	if err := r.watchNodeModeAdmission(c, mgr); err != nil {
+		return fmt.Errorf("watch node-mode admission resources: %w", err)
 	}
 
 	// Watch owned DaemonSets and requeue the owner ClusterPolicy. The predicate drops

@@ -27,7 +27,7 @@ import (
 )
 
 const admissionPolicyName = "gpu-operator-clusterpolicy-creation"
-const nodeModePolicyName = "gpu-operator-node-allocation-mode"
+const NodeModePolicyName = "gpu-operator-node-allocation-mode"
 
 // EnsureAdmission also covers installations without Helm (including OLM).
 // Retain this parameterized policy after source deletion: absence of GPUCluster
@@ -77,7 +77,7 @@ func EnsureNodeModeAdmission(ctx context.Context, c client.Client, source client
 			Message: ModeLabel + " must be device-plugin or dra, or the label can be removed.",
 		}},
 	}
-	err := ensurePolicyAndBinding(ctx, c, nodeModePolicyName, spec, nil, source)
+	err := ensurePolicyAndBinding(ctx, c, NodeModePolicyName, spec, nil, source)
 	if meta.IsNoMatchError(err) {
 		// Older clusters can run ClusterPolicy without the v1 admission policy API.
 		return nil

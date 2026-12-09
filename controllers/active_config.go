@@ -98,23 +98,36 @@ func clusterPolicyCoexistenceBlocker(cp *gpuv1.ClusterPolicy, gc *nvidiav1alpha1
 // resolveActiveConfig returns the singleton sources that may supply cluster
 // configuration. A rejected ClusterPolicy cannot affect DRA placement or drivers.
 func resolveActiveConfig(ctx context.Context, c client.Reader) (*gpuv1.ClusterPolicy, *nvidiav1alpha1.GPUCluster, error) {
+	cps, gcs, err := listSourceConfigs(ctx, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	cp, gc := activeConfigFromSources(cps, gcs)
+	return cp, gc, nil
+}
+
+func listSourceConfigs(ctx context.Context, c client.Reader) ([]gpuv1.ClusterPolicy, []nvidiav1alpha1.GPUCluster, error) {
 	clusterPolicies := &gpuv1.ClusterPolicyList{}
 	if err := c.List(ctx, clusterPolicies); err != nil {
 		return nil, nil, fmt.Errorf("failed to list ClusterPolicy: %w", err)
 	}
 
-	var gpuCluster *nvidiav1alpha1.GPUCluster
 	gpuClusters := &nvidiav1alpha1.GPUClusterList{}
 	if err := c.List(ctx, gpuClusters); err != nil {
 		return nil, nil, fmt.Errorf("failed to list GPUCluster: %w", err)
 	}
-	if len(gpuClusters.Items) > 0 {
-		gpuCluster = &gpuClusters.Items[0]
+	return clusterPolicies.Items, gpuClusters.Items, nil
+}
+
+func activeConfigFromSources(cps []gpuv1.ClusterPolicy, gcs []nvidiav1alpha1.GPUCluster) (*gpuv1.ClusterPolicy, *nvidiav1alpha1.GPUCluster) {
+	var gpuCluster *nvidiav1alpha1.GPUCluster
+	if len(gcs) > 0 {
+		gpuCluster = &gcs[0]
 	}
 
-	clusterPolicy := getSingletonClusterPolicy(clusterPolicies.Items)
+	clusterPolicy := getSingletonClusterPolicy(cps)
 	if clusterPolicyCreatedAfterGPUCluster(clusterPolicy, gpuCluster) {
 		clusterPolicy = nil
 	}
-	return clusterPolicy, gpuCluster, nil
+	return clusterPolicy, gpuCluster
 }

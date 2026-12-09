@@ -210,16 +210,17 @@ func (r *NodeLabelingReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	logger := log.FromContext(ctx)
 	logger.Info("Reconciling node labels")
 
-	clusterPolicy, gpuCluster, err := resolveActiveConfig(ctx, r.Client)
+	cps, gcs, err := listSourceConfigs(ctx, r.Client)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	cleanupPending, cleanupErr := r.reconcileDeletedStackCleanup(ctx)
+	cleanupPending, cleanupErr := r.reconcileDeletedStackCleanup(ctx, cps, gcs)
 	if cleanupErr != nil {
 		// A failed cleanup reserves only the affected nodes; it must not freeze
 		// ordinary assignment to the surviving stack on other nodes.
 		logger.Error(cleanupErr, "Source node cleanup will be retried")
 	}
+	clusterPolicy, gpuCluster := activeConfigFromSources(cps, gcs)
 	if clusterPolicy == nil && gpuCluster == nil {
 		logger.Info("No eligible ClusterPolicy or GPUCluster exists, skipping node labeling")
 		if cleanupPending {
@@ -287,21 +288,13 @@ func (r *NodeLabelingReconciler) Reconcile(ctx context.Context, req ctrl.Request
 // reconcileDeletedStackCleanup clears node placement metadata for deleting ClusterPolicy
 // and GPUCluster resources after their teardown checks pass. It reports whether another
 // reconcile is needed to observe node cleanup or resource deletion.
-func (r *NodeLabelingReconciler) reconcileDeletedStackCleanup(ctx context.Context) (bool, error) {
-	cps := &gpuv1.ClusterPolicyList{}
-	gcs := &nvidiav1alpha1.GPUClusterList{}
-	if err := r.List(ctx, cps); err != nil {
-		return false, err
+func (r *NodeLabelingReconciler) reconcileDeletedStackCleanup(ctx context.Context, cps []gpuv1.ClusterPolicy, gcs []nvidiav1alpha1.GPUCluster) (bool, error) {
+	sources := make([]client.Object, 0, len(cps)+len(gcs))
+	for i := range cps {
+		sources = append(sources, &cps[i])
 	}
-	if err := r.List(ctx, gcs); err != nil {
-		return false, err
-	}
-	sources := []client.Object{}
-	for i := range cps.Items {
-		sources = append(sources, &cps.Items[i])
-	}
-	for i := range gcs.Items {
-		sources = append(sources, &gcs.Items[i])
+	for i := range gcs {
+		sources = append(sources, &gcs[i])
 	}
 	var sourcesReadyForCleanup []client.Object
 	cleanupPending := false

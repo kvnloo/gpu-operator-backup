@@ -74,6 +74,13 @@ func deleteSource(t *testing.T, c client.Client, obj client.Object) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj))
 }
 
+func reconcileDeletedStackCleanupForTest(t *testing.T, r *NodeLabelingReconciler) (bool, error) {
+	t.Helper()
+	cps, gcs, err := listSourceConfigs(t.Context(), r.Client)
+	require.NoError(t, err)
+	return r.reconcileDeletedStackCleanup(t.Context(), cps, gcs)
+}
+
 func TestClusterPolicyDeletionWaitsForNodeCleanupObservation(t *testing.T) {
 	cp := testSourceCP()
 	node := selectedNode(coexistence.DP)
@@ -111,7 +118,7 @@ func TestClusterPolicyDeletionWaitsForNodeCleanupObservation(t *testing.T) {
 		},
 	})
 	r := &NodeLabelingReconciler{Client: cached, APIReader: c}
-	_, err = r.reconcileDeletedStackCleanup(t.Context())
+	_, err = reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp))
 	require.Contains(t, cp.Finalizers, nodeCleanupFinalizer, "a successful patch is not observation")
@@ -123,7 +130,7 @@ func TestClusterPolicyDeletionWaitsForNodeCleanupObservation(t *testing.T) {
 	require.Equal(t, "false", node.Labels["nvidia.com/gpu.deploy.dcgm-exporter"])
 	require.Equal(t, "false", node.Labels[driverDeployLabelKey])
 	require.Equal(t, "true", node.Annotations[driverAutoUpgradeAnnotationKey])
-	_, err = r.reconcileDeletedStackCleanup(t.Context())
+	_, err = reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
 	// The fake client has no garbage collector, so the operands remain untouched.
@@ -151,7 +158,7 @@ func TestCleanupRetriesPreserveSurvivingSelections(t *testing.T) {
 			deleteSource(t, c, cp)
 
 			r := &NodeLabelingReconciler{Client: c, APIReader: c}
-			_, err := r.reconcileDeletedStackCleanup(t.Context())
+			_, err := reconcileDeletedStackCleanupForTest(t, r)
 			require.NoError(t, err)
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
 			// Surviving DRA may activate before the terminating CP disappears.
@@ -160,7 +167,7 @@ func TestCleanupRetriesPreserveSurvivingSelections(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.wantSelection, node.Annotations[coexistence.SelectionAnnotation])
 			require.NoError(t, c.Update(t.Context(), node))
-			_, err = r.reconcileDeletedStackCleanup(t.Context())
+			_, err = reconcileDeletedStackCleanupForTest(t, r)
 			require.NoError(t, err)
 			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
 			require.Equal(t, tc.wantSelection, node.Annotations[coexistence.SelectionAnnotation])
@@ -184,19 +191,19 @@ func TestCleanupFailureAndRestart(t *testing.T) {
 		return c.Patch(ctx, obj, p, opts...)
 	}})
 	r := &NodeLabelingReconciler{Client: failing, APIReader: base}
-	_, err := r.reconcileDeletedStackCleanup(t.Context())
+	_, err := reconcileDeletedStackCleanupForTest(t, r)
 	require.ErrorContains(t, err, fmt.Sprintf("clean stack labels on node %q", node.Name))
 	require.ErrorContains(t, err, "node write unavailable")
 	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(cp), cp))
 	require.Contains(t, cp.Finalizers, nodeCleanupFinalizer)
 	// A replacement controller resumes only the unfinished metadata phase.
 	r = &NodeLabelingReconciler{Client: base, APIReader: base}
-	_, err = r.reconcileDeletedStackCleanup(t.Context())
+	_, err = reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(node), node))
 	require.Empty(t, node.Annotations)
 	require.Empty(t, node.Labels)
-	_, err = r.reconcileDeletedStackCleanup(t.Context())
+	_, err = reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.True(t, apierrors.IsNotFound(base.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
 }
@@ -233,7 +240,7 @@ func TestGPUClusterCleansNodeLabelsAfterClaimDrain(t *testing.T) {
 	require.NotZero(t, result.RequeueAfter)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(gc), gc))
 	require.Contains(t, gc.Finalizers, gpuClusterFinalizer)
-	_, err = labels.reconcileDeletedStackCleanup(t.Context())
+	_, err = reconcileDeletedStackCleanupForTest(t, labels)
 	require.NoError(t, err)
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
 	require.Contains(t, node.Labels, draDriverDeployLabelKey)
@@ -252,7 +259,7 @@ func TestGPUClusterCleansNodeLabelsAfterClaimDrain(t *testing.T) {
 
 	// Node cleanup can start as soon as the claim-drain finalizer is gone.
 	for range 2 {
-		_, err = labels.reconcileDeletedStackCleanup(t.Context())
+		_, err = reconcileDeletedStackCleanupForTest(t, labels)
 		require.NoError(t, err)
 	}
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(node), node))
@@ -350,13 +357,13 @@ func TestCleanupPatchConflictPreservesConcurrentMode(t *testing.T) {
 		return c.Patch(ctx, obj, p, opts...)
 	}})
 	r := &NodeLabelingReconciler{Client: racing, APIReader: base}
-	pending, err := r.reconcileDeletedStackCleanup(t.Context())
+	pending, err := reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.True(t, pending)
 	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(cp), cp))
 	require.Contains(t, cp.Finalizers, nodeCleanupFinalizer)
 	r.Client = base
-	_, err = r.reconcileDeletedStackCleanup(t.Context())
+	_, err = reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(node), node))
 	require.Equal(t, coexistence.DRA, node.Labels[coexistence.ModeLabel])
@@ -375,7 +382,7 @@ func TestSimultaneousSourceDeletionConverges(t *testing.T) {
 
 	r := &NodeLabelingReconciler{Client: c, APIReader: c}
 	for range 4 {
-		_, err := r.reconcileDeletedStackCleanup(t.Context())
+		_, err := reconcileDeletedStackCleanupForTest(t, r)
 		require.NoError(t, err)
 	}
 	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
@@ -464,7 +471,7 @@ func TestNodeCleanupContinuesAfterConflict(t *testing.T) {
 		},
 	})}
 
-	pending, err := r.reconcileDeletedStackCleanup(t.Context())
+	pending, err := reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.True(t, pending)
 	require.ElementsMatch(t, []string{nodeA.Name, nodeB.Name}, attempted)
@@ -477,7 +484,7 @@ func TestNodeCleanupContinuesAfterConflict(t *testing.T) {
 	require.NoError(t, base.Get(t.Context(), client.ObjectKey{Name: attempted[1]}, node))
 	require.NotContains(t, node.Labels, label)
 
-	_, err = r.reconcileDeletedStackCleanup(t.Context())
+	_, err = reconcileDeletedStackCleanupForTest(t, r)
 	require.NoError(t, err)
 	require.True(t, apierrors.IsNotFound(base.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
 }
@@ -499,7 +506,7 @@ func TestDriverLabelCleanupWaitsForGPUClusterClaimDrain(t *testing.T) {
 
 	r := &NodeLabelingReconciler{Client: c, APIReader: c}
 	for range 2 {
-		_, err := r.reconcileDeletedStackCleanup(t.Context())
+		_, err := reconcileDeletedStackCleanupForTest(t, r)
 		require.NoError(t, err)
 	}
 	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
@@ -514,7 +521,7 @@ func TestDriverLabelCleanupWaitsForGPUClusterClaimDrain(t *testing.T) {
 	_, err := gcReconciler.Reconcile(t.Context(), gccRequest(gc.Name))
 	require.NoError(t, err)
 	for range 2 {
-		_, err := r.reconcileDeletedStackCleanup(t.Context())
+		_, err := reconcileDeletedStackCleanupForTest(t, r)
 		require.NoError(t, err)
 	}
 	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(gc), gc)))
@@ -544,7 +551,7 @@ func TestDriverLabelCleanupChecksDriverCRs(t *testing.T) {
 
 			r := &NodeLabelingReconciler{Client: c, APIReader: c}
 			for range 2 {
-				_, err := r.reconcileDeletedStackCleanup(t.Context())
+				_, err := reconcileDeletedStackCleanupForTest(t, r)
 				require.NoError(t, err)
 			}
 			require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(cp), cp)))
@@ -581,4 +588,46 @@ func TestCleanupErrorDoesNotFreezeUnrelatedNodeAssignment(t *testing.T) {
 	require.Equal(t, "true", fresh.Labels[draDriverDeployLabelKey])
 	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(old), old))
 	require.Equal(t, coexistence.DP, old.Annotations[coexistence.SelectionAnnotation])
+}
+
+func TestNodeLabelingDoesNotRestorePlacementRemovedByCleanup(t *testing.T) {
+	cp := testSourceCP()
+	node := selectedNode(coexistence.DP)
+	node.Labels[devicePluginDeployLabelKey] = "true"
+	base := lifecycleClient(t, cp, node)
+	deleteOnNextRead := true
+	cleaned := false
+	c := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if _, isClusterPolicies := list.(*gpuv1.ClusterPolicyList); isClusterPolicies && deleteOnNextRead {
+				deleteOnNextRead = false
+				return c.Delete(ctx, cp.DeepCopy())
+			}
+			return nil
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if target, ok := obj.(*corev1.Node); ok {
+				selection := target.Annotations[coexistence.SelectionAnnotation]
+				if cleaned {
+					require.Empty(t, selection)
+					require.NotContains(t, target.Labels, devicePluginDeployLabelKey)
+				}
+				cleaned = selection == ""
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r := &NodeLabelingReconciler{Client: c, APIReader: base, Namespace: "test"}
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{})
+	require.NoError(t, err)
+	_, err = r.Reconcile(t.Context(), ctrl.Request{})
+	require.NoError(t, err)
+	require.True(t, cleaned)
+	require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(node), node))
+	require.NotContains(t, node.Annotations, coexistence.SelectionAnnotation)
+	require.NotContains(t, node.Labels, devicePluginDeployLabelKey)
 }

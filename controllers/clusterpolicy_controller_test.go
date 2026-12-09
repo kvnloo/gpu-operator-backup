@@ -36,6 +36,7 @@ import (
 
 	gpuv1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1"
 	nvidiav1alpha1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
+	"github.com/NVIDIA/gpu-operator/internal/coexistence"
 	gpuconsts "github.com/NVIDIA/gpu-operator/internal/consts"
 )
 
@@ -209,7 +210,7 @@ func TestNVIDIADriverUpgradeIncomplete(t *testing.T) {
 				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.nodes...).Build(),
 			}
 
-			actual, err := reconciler.nvidiaDriverUpgradeIncomplete(context.Background())
+			actual, err := reconciler.nvidiaDriverUpgradeIncomplete(context.Background(), false)
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, actual)
 		})
@@ -362,6 +363,42 @@ func TestClusterPolicyReconcileBecomesReadyAfterIncompleteNodeDeletion(t *testin
 	require.Zero(t, result.RequeueAfter)
 
 	require.NoError(t, c.Delete(t.Context(), node))
+	_, err = r.Reconcile(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, gpuv1.Ready, clusterPolicyState(t, c, cp.Name))
+}
+
+func TestClusterPolicyReadinessUsesDevicePluginAssignmentDuringCoexistence(t *testing.T) {
+	cp := clusterPolicyForUpgradeTest(true)
+	upgradeStateLabel := upgrade.GetUpgradeStateLabelKey()
+	dpNode := nodeWithLabels("dp-node", map[string]string{
+		gpuconsts.NVIDIADriverOwnerLabel: "driver-a",
+		upgradeStateLabel:                upgrade.UpgradeStateDone,
+		devicePluginDeployLabelKey:       "false",
+	})
+	dpNode.Annotations = map[string]string{coexistence.SelectionAnnotation: coexistence.DP}
+	draNode := nodeWithLabels("dra-node", map[string]string{
+		gpuconsts.NVIDIADriverOwnerLabel: "driver-b",
+		upgradeStateLabel:                upgrade.UpgradeStateFailed,
+	})
+	draNode.Annotations = map[string]string{coexistence.SelectionAnnotation: coexistence.DRA}
+	r, c, _ := newClusterPolicyUpgradeTestReconciler(t, cp, dpNode, draNode)
+	require.NoError(t, c.Create(t.Context(), testSourceGC()))
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cp)}
+
+	_, err := r.Reconcile(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, gpuv1.Ready, clusterPolicyState(t, c, cp.Name))
+
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(dpNode), dpNode))
+	dpNode.Labels[upgradeStateLabel] = upgrade.UpgradeStateUpgradeRequired
+	require.NoError(t, c.Update(t.Context(), dpNode))
+	_, err = r.Reconcile(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, gpuv1.NotReady, clusterPolicyState(t, c, cp.Name))
+
+	dpNode.Annotations[coexistence.SelectionAnnotation] = coexistence.DRA
+	require.NoError(t, c.Update(t.Context(), dpNode))
 	_, err = r.Reconcile(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, gpuv1.Ready, clusterPolicyState(t, c, cp.Name))

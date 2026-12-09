@@ -68,7 +68,7 @@ func TestNodeModeAdmissionOwnership(t *testing.T) {
 	require.NoError(t, gpuv1alpha1.AddToScheme(scheme))
 	cp := &gpuv1.ClusterPolicy{ObjectMeta: metav1.ObjectMeta{Name: "cluster-policy", UID: "cp"}}
 	gc := &gpuv1alpha1.GPUCluster{ObjectMeta: metav1.ObjectMeta{Name: "gpu-cluster", UID: "gc"}}
-	key := client.ObjectKey{Name: nodeModePolicyName}
+	key := client.ObjectKey{Name: NodeModePolicyName}
 
 	t.Run("operator-managed", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
@@ -102,7 +102,7 @@ func TestNodeModeAdmissionOwnership(t *testing.T) {
 	})
 
 	t.Run("Helm-managed", func(t *testing.T) {
-		meta := metav1.ObjectMeta{Name: nodeModePolicyName, Annotations: map[string]string{"meta.helm.sh/release-name": "gpu-operator"}}
+		meta := metav1.ObjectMeta{Name: NodeModePolicyName, Annotations: map[string]string{"meta.helm.sh/release-name": "gpu-operator"}}
 		policy := &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: meta}
 		binding := &admissionv1.ValidatingAdmissionPolicyBinding{ObjectMeta: meta}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy, binding).Build()
