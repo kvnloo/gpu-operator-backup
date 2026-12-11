@@ -1017,8 +1017,9 @@ spec:
                         type: object
                     type: object
                   image:
-                    description: NVIDIA DRA driver image name
-                    pattern: ^[a-zA-Z0-9\-]+$
+                    description: NVIDIA DRA driver image name or full reference when
+                      repository and version are empty
+                    pattern: '[a-zA-Z0-9\-]+'
                     type: string
                   imagePullPolicy:
                     description: Image pull policy
@@ -1035,6 +1036,12 @@ spec:
                     description: NVIDIA DRA driver image tag
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: repository and version must be empty when image contains
+                    a tag or digest
+                  rule: '!has(self.image) || !(self.image.contains('':'') || self.image.contains(''@''))
+                    || ((!has(self.repository) || size(self.repository) == 0) && (!has(self.version)
+                    || size(self.version) == 0))'
               hostPaths:
                 description: HostPaths defines the host paths used in host-path volumes
                   for various components.
