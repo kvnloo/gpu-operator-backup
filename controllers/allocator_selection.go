@@ -105,7 +105,7 @@ func (nlc *nodeLabelingController) reconcileNodeAllocator(ctx context.Context, n
 	}
 
 	if selectionErr != nil {
-		nlc.withdrawPlacement(ctx, node.Labels, node.Name)
+		nlc.withdrawPlacement(ctx, node, "")
 	} else {
 		nlc.reconcileAllocatorPlacement(ctx, node, stack)
 	}
@@ -132,7 +132,7 @@ func (nlc *nodeLabelingController) reconcileAllocatorPlacement(ctx context.Conte
 	dpEligible, draEligible := allocationEligibility(nlc.clusterPolicy, nlc.gpuCluster)
 	eligible := (stack == allocator.DP && dpEligible) || (stack == allocator.DRA && draEligible)
 	if !eligible {
-		nlc.withdrawPlacement(ctx, labels, node.Name)
+		nlc.withdrawPlacement(ctx, node, stack)
 		if stack != "" {
 			nlc.logger.Info("Waiting to deploy desired GPU stack on node", "node", node.Name, "stack", stack)
 		}
@@ -143,7 +143,7 @@ func (nlc *nodeLabelingController) reconcileAllocatorPlacement(ctx context.Conte
 	// while kubelet needs it to unprepare claims. After removing its deploy label,
 	// wait for the plugin Pod to disappear before enabling device-plugin placement.
 	if stack == allocator.DP && nlc.draPlacementPending(ctx, node) {
-		nlc.withdrawPlacement(ctx, labels, node.Name)
+		nlc.withdrawPlacement(ctx, node, stack)
 		nlc.draPluginRemovalDeferred = true
 		if labels[draDriverDeployLabelKey] != "" {
 			nlc.logger.Info("Waiting for DRA claim cleanup before enabling device-plugin placement", "node", node.Name)
@@ -157,19 +157,31 @@ func (nlc *nodeLabelingController) reconcileAllocatorPlacement(ctx context.Conte
 	nlc.updateGPUStateLabels(ctx, labels, node.Name, stack)
 }
 
-func (nlc *nodeLabelingController) withdrawPlacement(ctx context.Context, labels map[string]string, nodeName string) {
+func (nlc *nodeLabelingController) withdrawPlacement(ctx context.Context, node *corev1.Node, requestedStack string) {
+	labels := node.Labels
+	// Keep component opt-outs so waiting for the requested stack cannot re-enable them.
+	disabled := map[string]string{}
+	if requestedStack != "" {
+		for key := range stackExclusiveKeys(requestedStack) {
+			if labels[key] == "false" {
+				disabled[key] = "false"
+			}
+		}
+	}
+
 	driver, driverOK := labels[driverDeployLabelKey]
 	vgpu, vgpuOK := labels[vgpuManagerDeployLabelKey]
 	plugin := labels[draDriverDeployLabelKey]
 	configManager, configManagerSet := labels[draConfigManagerDeployLabelKey]
 	removeAllGPUStateLabels(labels)
+	maps.Copy(labels, disabled)
 	if driverOK {
 		labels[driverDeployLabelKey] = driver
 	}
 	if vgpuOK {
 		labels[vgpuManagerDeployLabelKey] = vgpu
 	}
-	if plugin != "" && nlc.nodeHasDRAClaimPods(ctx, nodeName) {
+	if plugin != "" && nlc.nodeHasDRAClaimPods(ctx, node.Name) {
 		retainDRAPluginLabels(labels, plugin, configManager, configManagerSet)
 		nlc.draPluginRemovalDeferred = true
 	}

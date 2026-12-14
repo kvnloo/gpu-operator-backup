@@ -209,6 +209,45 @@ func TestDisabledSelectionWaitsForAvailableStackAfterReenable(t *testing.T) {
 	require.NotContains(t, node.Labels, draDriverDeployLabelKey)
 }
 
+func TestWaitingForStackPreservesRequestedOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		stack, requested, stale string
+	}{
+		{allocator.DRA, draDCGMExporterDeployLabelKey, dcgmExporterDeployLabelKey},
+		{allocator.DP, dcgmExporterDeployLabelKey, draDCGMExporterDeployLabelKey},
+	} {
+		t.Run(tc.stack, func(t *testing.T) {
+			nlc := &nodeLabelingController{client: lifecycleClient(t), logger: logr.Discard()}
+			if tc.stack == allocator.DRA {
+				nlc.clusterPolicy = testSourceCP()
+			} else {
+				nlc.gpuCluster = testSourceGC()
+			}
+			node := selectedNode("")
+			node.Labels[allocator.ModeLabel] = tc.stack
+			node.Labels[tc.requested] = "false"
+			node.Labels[tc.stale] = "false"
+
+			_, err := nlc.reconcileNodeAllocator(t.Context(), node)
+			require.NoError(t, err)
+			require.NotContains(t, node.Annotations, allocator.SelectionAnnotation)
+			require.Equal(t, "false", node.Labels[tc.requested])
+			require.NotContains(t, node.Labels, tc.stale)
+
+			// Replace the sole source with the requested stack.
+			if tc.stack == allocator.DRA {
+				nlc.clusterPolicy, nlc.gpuCluster = nil, testSourceGC()
+			} else {
+				nlc.clusterPolicy, nlc.gpuCluster = testSourceCP(), nil
+			}
+			_, err = nlc.reconcileNodeAllocator(t.Context(), node)
+			require.NoError(t, err)
+			require.Equal(t, tc.stack, node.Annotations[allocator.SelectionAnnotation])
+			require.Equal(t, "false", node.Labels[tc.requested])
+		})
+	}
+}
+
 func TestMissingDefaultDoesNotStick(t *testing.T) {
 	nlc := &nodeLabelingController{client: lifecycleClient(t), clusterPolicy: testSourceCP(), defaultStack: allocator.DRA, logger: logr.Discard()}
 	node := selectedNode("")
@@ -406,6 +445,7 @@ func TestDRAHandoffWaitsForClaimsAndPlugin(t *testing.T) {
 			namespace := "gpu-operator"
 			node := selectedNode(allocator.DRA)
 			node.Labels[allocator.ModeLabel] = allocator.DP
+			node.Labels[dcgmExporterDeployLabelKey] = "false"
 			node.Labels[draDriverDeployLabelKey] = "true"
 			node.Labels[draValidatorDeployLabelKey] = "true"
 			node.Labels[draConfigManagerDeployLabelKey] = "true"
@@ -458,6 +498,7 @@ func TestDRAHandoffWaitsForClaimsAndPlugin(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, allocator.DRA, node.Annotations[allocator.SelectionAnnotation])
 				require.Equal(t, "true", node.Labels[driverDeployLabelKey])
+				require.Equal(t, "false", node.Labels[dcgmExporterDeployLabelKey])
 				require.NotContains(t, node.Labels, draValidatorDeployLabelKey)
 				require.NotContains(t, node.Labels, devicePluginDeployLabelKey)
 				require.NotContains(t, node.Labels, gpuConfigManagerDeployLabelKey)
@@ -499,6 +540,7 @@ func TestDRAHandoffWaitsForClaimsAndPlugin(t *testing.T) {
 			require.Equal(t, upgrade.UpgradeStatePodRestartRequired, node.Labels[upgrade.GetUpgradeStateLabelKey()])
 			require.NotContains(t, node.Labels, draDriverDeployLabelKey)
 			require.Equal(t, "true", node.Labels[devicePluginDeployLabelKey])
+			require.Equal(t, "false", node.Labels[dcgmExporterDeployLabelKey])
 			require.Equal(t, "true", node.Labels[gpuConfigManagerDeployLabelKey])
 			require.NotContains(t, node.Labels, draConfigManagerDeployLabelKey)
 			require.Equal(t, allocator.DP, node.Annotations[allocator.SelectionAnnotation])
