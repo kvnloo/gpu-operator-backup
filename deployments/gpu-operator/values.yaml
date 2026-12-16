@@ -674,9 +674,9 @@ draDriver:
   # at startup. A GPU kubeletPlugin.env FEATURE_GATES override must be literal.
   # e.g. featureGates: {MPSSupport: true, NVMLDeviceHealthCheck: true}
   featureGates: {}
-  # gpus configures the gpu.nvidia.com / mig.nvidia.com / vfio.gpu.nvidia.com
-  # capability (the gpus container of the kubelet-plugin DaemonSet). It is
-  # always deployed.
+  # gpus configures the gpu.nvidia.com / mig.nvidia.com / vfio.gpu.nvidia.com /
+  # admin.gpu.nvidia.com capability (the gpus container of the kubelet-plugin
+  # DaemonSet). It is always deployed.
   gpus:
     # kubeletPlugin overrides env/resources for the gpus container.
     # Scheduling is opinionated and not configurable here. All fields are optional:

@@ -469,6 +469,8 @@ func isValidComponent() bool {
 		fallthrough
 	case gpuConfigComponent:
 		fallthrough
+	case draGPUComponent:
+		fallthrough
 	case NVIDIAFS:
 		fallthrough
 	case GDRCOPY:
@@ -664,6 +666,15 @@ func validateComponent(ctx context.Context, componentFlag string) error {
 		}
 		if err := gpuConfig.validate(); err != nil {
 			return fmt.Errorf("error waiting for the GPU configuration applier: %w", err)
+		}
+		return nil
+	case draGPUComponent:
+		draGPU := &DRAGPU{
+			nvpci:      nvpci.New(),
+			runCommand: runCommand,
+		}
+		if err := draGPU.validate(); err != nil {
+			return fmt.Errorf("error validating DRA GPU access: %w", err)
 		}
 		return nil
 	default:
@@ -1633,15 +1644,19 @@ func (v *VfioPCI) runValidation() error {
 	}
 
 	for _, dev := range nvdevices {
-		// TODO: Do not hardcode a list of VFIO driver names. This would be possible if we
-		// added an API to go-nvlib which returns the most suitable VFIO driver for a GPU,
-		// using logic similar to https://github.com/NVIDIA/k8s-driver-manager/commit/874c8cd26d775db437f16a42c3e44e74301b3a35
-		if dev.Driver != "vfio-pci" && dev.Driver != "nvgrace_gpu_vfio_pci" {
+		if !isVFIODriver(dev.Driver) {
 			return fmt.Errorf("device not bound to 'vfio-pci'; device: %s driver: '%s'", dev.Address, dev.Driver)
 		}
 	}
 
 	return nil
+}
+
+// TODO: Do not hardcode a list of VFIO driver names. This would be possible if we
+// added an API to go-nvlib which returns the most suitable VFIO driver for a GPU,
+// using logic similar to https://github.com/NVIDIA/k8s-driver-manager/commit/874c8cd26d775db437f16a42c3e44e74301b3a35
+func isVFIODriver(driver string) bool {
+	return driver == "vfio-pci" || driver == "nvgrace_gpu_vfio_pci"
 }
 
 func (v *VGPUManager) validate() error {

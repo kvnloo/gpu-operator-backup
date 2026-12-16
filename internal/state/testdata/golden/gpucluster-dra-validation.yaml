@@ -20,7 +20,7 @@ spec:
           adminAccess: true
           allocationMode: ExactCount
           count: 1
-          deviceClassName: gpu.nvidia.com
+          deviceClassName: admin.gpu.nvidia.com
         name: validation-gpu
 ---
 apiVersion: apps/v1
@@ -79,9 +79,12 @@ spec:
         name: nvidia-dra-validator
       initContainers:
       - command:
-        - sh
-        - -c
-        - nvidia-smi -L
+        - nvidia-validator
+        env:
+        - name: COMPONENT
+          value: dra-gpu
+        - name: OUTPUT_DIR
+          value: /tmp
         image: nvcr.io/nvidia/gpu-operator-validator:test
         imagePullPolicy: IfNotPresent
         name: gpu-validation
