@@ -1917,6 +1917,14 @@ func TestDCGMExporterAccessOverrides(t *testing.T) {
 			uid: true, env: []gpuv1.EnvVar{{Name: "DCGM_EXPORTER_CONFIG_FILE", Value: "/exporter.yaml"}},
 			args: []string{"--kubernetes-enable-pod-uid=false"}, pods: true, token: true,
 		},
+		"expanded flag enables Pod reads": {
+			env:  []gpuv1.EnvVar{{Name: "FEATURE", Value: "pod-labels"}},
+			args: []string{"--kubernetes-enable-$(FEATURE)"}, pods: true, token: true,
+		},
+		"escaped reference is not expanded twice": {
+			env:  []gpuv1.EnvVar{{Name: "YES", Value: "true"}, {Name: "VALUE", Value: "$$(YES)"}},
+			args: []string{"--kubernetes-enable-pod-labels=$(VALUE)"},
+		},
 		"file alone does not authorize Pod reads": {args: []string{"--config-file=/exporter.yaml"}},
 		"both features explicitly disabled": {
 			uid: true, args: []string{"--config-file", "/exporter.yaml", "--kubernetes-enable-pod-uid=false", "--kubernetes-enable-pod-labels=false"},

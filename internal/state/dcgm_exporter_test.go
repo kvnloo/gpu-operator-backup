@@ -163,6 +163,19 @@ func TestDCGMExporterPodLabelAllowlistDefault(t *testing.T) {
 		spec *nvidiav1.DCGMExporterSpec
 		want []string
 	}{
+		"expanded config selector preserves the file filter": {
+			spec: &nvidiav1.DCGMExporterSpec{
+				Env:  []nvidiav1.EnvVar{{Name: "CONFIG_ARG", Value: "--config-file=/site.yaml"}},
+				Args: []string{"--kubernetes-enable-pod-labels", "$(CONFIG_ARG)"},
+			},
+		},
+		"escaped selector remains literal": {
+			spec: &nvidiav1.DCGMExporterSpec{
+				Env:  []nvidiav1.EnvVar{{Name: "CONFIG_ARG", Value: "--config-file=/site.yaml"}},
+				Args: []string{"--kubernetes-enable-pod-labels", "$$(CONFIG_ARG)"},
+			},
+			want: []string{".*"},
+		},
 		"CLI enables labels through an environment reference": {
 			spec: &nvidiav1.DCGMExporterSpec{Args: []string{"--kubernetes-enable-pod-labels=$(DCGM_EXPORTER_KUBERNETES)"}},
 			want: []string{".*"},

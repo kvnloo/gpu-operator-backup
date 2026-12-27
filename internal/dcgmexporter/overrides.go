@@ -17,7 +17,7 @@
 package dcgmexporter
 
 import (
-	"maps"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -50,20 +50,24 @@ func MetadataEnv(spec *gpuv1.DCGMExporterSpec) []corev1.EnvVar {
 // Overrides holds effective exporter options keyed by environment variable.
 type Overrides map[string]string
 
-// ParseOverrides expands direct references in container order. CLI flags take
-// precedence, but their references still use the original environment.
+// ParseOverrides expands environment variables in container order. Expand
+// whole arguments before parsing flags, as a reference may supply a flag name.
 func ParseOverrides(env []corev1.EnvVar, args []string) Overrides {
 	values := make(Overrides, len(env))
 	for _, v := range env {
 		values[v.Name] = expand(v.Value, values)
 	}
 
-	flags := make(Overrides)
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--" {
+	expanded := make([]string, len(args))
+	for i, arg := range args {
+		expanded[i] = expand(arg, values)
+	}
+
+	for i := 0; i < len(expanded); i++ {
+		if expanded[i] == "--" {
 			break
 		}
-		flag, value, assigned := strings.Cut(args[i], "=")
+		flag, value, assigned := strings.Cut(expanded[i], "=")
 		var name string
 		switch flag {
 		case "--kubernetes-enable-pod-labels", "-kubernetes-enable-pod-labels":
@@ -85,26 +89,33 @@ func ParseOverrides(env []corev1.EnvVar, args []string) Overrides {
 			case PodLabelsEnvName, PodUIDEnvName:
 				value = "true"
 			default:
-				if i+1 == len(args) {
+				if i+1 == len(expanded) {
 					continue
 				}
 				i++
-				value = args[i]
+				value = expanded[i]
 			}
 		}
-		flags[name] = expand(value, values)
+		values[name] = value
 	}
-	maps.Copy(values, flags)
+
 	return values
 }
 
+var kubeletReference = regexp.MustCompile(`\$\$|\$\([^)]*\)`)
+
+// Kubelet treats $$ as a literal dollar and leaves unknown references
+// intact. Replacements are never expanded a second time.
 func expand(value string, values Overrides) string {
-	if strings.HasPrefix(value, "$(") && strings.HasSuffix(value, ")") {
-		if expanded, ok := values[value[2:len(value)-1]]; ok {
+	return kubeletReference.ReplaceAllStringFunc(value, func(ref string) string {
+		if ref == "$$" {
+			return "$"
+		}
+		if expanded, ok := values[ref[2:len(ref)-1]]; ok {
 			return expanded
 		}
-	}
-	return value
+		return ref
+	})
 }
 
 // PodLabelAllowlist supplies the legacy default only when it cannot
