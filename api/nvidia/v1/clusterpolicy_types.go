@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"strconv"
 	"strings"
 
 	kata_v1alpha1 "github.com/NVIDIA/k8s-kata-manager/api/v1alpha1/config"
@@ -2357,40 +2356,6 @@ func (e *DCGMExporterSpec) IsPodUIDEnabled() bool {
 		return false
 	}
 	return *e.EnablePodUID
-}
-
-// EffectivePodLabelAllowlist preserves the Operator's all-labels default for
-// exporters that require an explicit pattern when pod labels are enabled.
-func (e *DCGMExporterSpec) EffectivePodLabelAllowlist() []string {
-	if len(e.PodLabelAllowlistRegex) > 0 {
-		return e.PodLabelAllowlistRegex
-	}
-
-	// Exporter environment variables override YAML. A default wildcard would
-	// expose labels excluded by a user-selected config file.
-	for _, arg := range e.Args {
-		flag, _, _ := strings.Cut(arg, "=")
-		if flag == "--config-file" || flag == "-config-file" {
-			return nil
-		}
-	}
-
-	podLabelsEnabled := e.IsPodLabelsEnabled()
-	for _, env := range e.Env {
-		switch env.Name {
-		case "DCGM_EXPORTER_KUBERNETES_POD_LABEL_ALLOWLIST_REGEX", "DCGM_EXPORTER_CONFIG_FILE":
-			return nil
-		case "DCGM_EXPORTER_KUBERNETES_ENABLE_POD_LABELS":
-			// The exporter parses its bool flags with strconv.ParseBool.
-			if enabled, err := strconv.ParseBool(env.Value); err == nil {
-				podLabelsEnabled = enabled
-			}
-		}
-	}
-	if podLabelsEnabled {
-		return []string{".*"}
-	}
-	return nil
 }
 
 // IsKubernetesPodMetadataEnabled returns true if any Kubernetes pod metadata

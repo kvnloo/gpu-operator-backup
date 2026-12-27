@@ -163,6 +163,10 @@ func TestDCGMExporterPodLabelAllowlistDefault(t *testing.T) {
 		spec *nvidiav1.DCGMExporterSpec
 		want []string
 	}{
+		"CLI enables labels through an environment reference": {
+			spec: &nvidiav1.DCGMExporterSpec{Args: []string{"--kubernetes-enable-pod-labels=$(DCGM_EXPORTER_KUBERNETES)"}},
+			want: []string{".*"},
+		},
 		"pod labels on without an allowlist": {
 			spec: &nvidiav1.DCGMExporterSpec{EnablePodLabels: new(true)},
 			want: []string{".*"},
