@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -35,6 +36,7 @@ import (
 
 	nvidiav1alpha1 "github.com/NVIDIA/gpu-operator/api/nvidia/v1alpha1"
 	"github.com/NVIDIA/gpu-operator/internal/consts"
+	"github.com/NVIDIA/gpu-operator/internal/dcgmexporter"
 )
 
 const (
@@ -154,6 +156,10 @@ func (s *dcgmExporterState) deleteOwnedServiceMonitor(ctx context.Context, owner
 
 func buildDCGMExporterRenderData(ctx context.Context, s *configurableState, cr *nvidiav1alpha1.GPUCluster, imagePath, apiVersion, openshiftVersion string) (any, error) {
 	spec := cr.Spec.DCGMExporter
+	env := dcgmexporter.MetadataEnv(spec)
+	for _, v := range spec.Env {
+		env = append(env, corev1.EnvVar{Name: v.Name, Value: v.Value})
+	}
 
 	// When standalone DCGM is enabled the exporter targets it; otherwise it runs embedded.
 	remoteHostEngine := ""
@@ -213,7 +219,7 @@ func buildDCGMExporterRenderData(ctx context.Context, s *configurableState, cr *
 		RemoteHostEngine:             remoteHostEngine,
 		Collectors:                   collectors,
 		HPCJobMappingDir:             hpcJobMappingDir,
-		PodLabelAllowlistRegex:       strings.Join(spec.PodLabelAllowlistRegex, ","),
+		PodLabelAllowlistRegex:       strings.Join(dcgmexporter.ParseOverrides(env, spec.Args).PodLabelAllowlist(spec), ","),
 		EnablePodLabels:              spec.IsPodLabelsEnabled(),
 		EnablePodUID:                 spec.IsPodUIDEnabled(),
 		HostPID:                      spec.IsHostPIDEnabled(),
